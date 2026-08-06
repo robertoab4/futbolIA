@@ -13,10 +13,12 @@ import numpy as np
 import pandas as pd
 
 from .geometry import PitchTransform, build_pitch_transform, estimate_pitch_corners, zone_name
-from .metrics import build_line_metrics, build_player_summary
+from .metrics import build_player_summary
 from .assignments import assign_tactical_roster, validate_roster
 from .config import DEFAULT_MODEL_PATH, MIN_PLAYER_GRASS_SCORE
-from .corrections import CorrectionSet
+from .corrections import CorrectionSet, apply_manual_assignments
+from .defensive_line import METRIC_COLUMNS, build_defensive_line_metrics
+from .trajectory import TrajectoryConfig, foot_contact_from_box, stabilize_trajectories
 
 PLAYER_NAMES = {
     "person", "player", "football-player", "football player", "athlete",
@@ -29,7 +31,7 @@ OFFICIAL_NAMES = {
 }
 BALL_NAMES = {"ball", "football", "soccer ball", "sports ball"}
 TRACKABLE_NAMES = PLAYER_NAMES | OFFICIAL_NAMES | BALL_NAMES
-PIPELINE_CACHE_VERSION = 10
+PIPELINE_CACHE_VERSION = 11
 LOGGER = logging.getLogger("football_analytics.pipeline")
 
 
@@ -46,6 +48,8 @@ class AnalysisResult:
     calibrated: bool
     calibration_quality: float = 0.0
     homography: list[list[float]] | None = None
+    pitch_length_m: float = 105.0
+    pitch_width_m: float = 68.0
     device: str = "CPU"
     source_name: str = "video"
     warnings: list[str] = field(default_factory=list)
@@ -293,6 +297,7 @@ def _assign_detected_goalkeepers(
     attack_red: str,
     halftime_s: float | None,
     switch_ends_at_halftime: bool,
+    pitch_length_m: float = 105.0,
 ) -> pd.DataFrame:
     """Assign detected keepers to the team defending their nearest goal."""
 
@@ -314,9 +319,11 @@ def _assign_detected_goalkeepers(
         if after_halftime:
             blue_attack = "-x" if blue_attack == "+x" else "+x"
             red_attack = "-x" if red_attack == "+x" else "+x"
-        blue_goal = 0.0 if blue_attack == "+x" else 105.0
-        red_goal = 0.0 if red_attack == "+x" else 105.0
+        blue_goal = 0.0 if blue_attack == "+x" else float(pitch_length_m)
+        red_goal = 0.0 if red_attack == "+x" else float(pitch_length_m)
         x_m = float(row["x_m"])
+        if not np.isfinite(x_m):
+            continue
         blue_distance = abs(x_m - blue_goal)
         red_distance = abs(x_m - red_goal)
         output.at[index, "team"] = "Azul" if blue_distance <= red_distance else "Rojo"
@@ -370,13 +377,11 @@ def _filter_detections_to_playing_surface(
             keep.append(True)
             continue
         x1, y1, x2, y2 = [float(value) for value in box]
-        x_px = (x1 + x2) / 2.0
-        y_px = y2
+        x_px, y_px = foot_contact_from_box((x1, y1, x2, y2))
         grass_score = _grass_contact_score(frame, x_px, y_px, x2 - x1)
-        x_m, y_m = transform.project(x_px, y_px)
-        on_calibrated_pitch = (
-            not transform.calibrated
-            or (-1.5 <= float(x_m) <= 106.5 and -1.5 <= float(y_m) <= 69.5)
+        _x_m, _y_m, on_calibrated_pitch, _coordinate_confidence = transform.project_validated(
+            x_px,
+            y_px,
         )
         keep.append(grass_score >= float(min_grass_score) and on_calibrated_pitch)
     return detections[np.asarray(keep, dtype=bool)]
@@ -393,8 +398,6 @@ def analyze_video(
     progress_callback: Callable[[float, str], None] | None = None,
     source_name: str | None = None,
     corrections: CorrectionSet | None = None,
-    formation_blue: str = "4-3-3",
-    formation_red: str = "4-3-3",
     attack_blue: str = "+x",
     attack_red: str = "-x",
     automatic_calibration: bool = False,
@@ -403,6 +406,8 @@ def analyze_video(
     min_grass_score: float = MIN_PLAYER_GRASS_SCORE,
     team_colour_blue: str | None = None,
     team_colour_red: str | None = None,
+    pitch_length_m: float = 105.0,
+    pitch_width_m: float = 68.0,
 ) -> AnalysisResult:
     """Run detection + tracking and return coach-facing tabular analytics."""
 
@@ -439,9 +444,15 @@ def analyze_video(
             detected_points, calibration_quality = estimate_pitch_corners(first_frame)
             if detected_points is not None:
                 effective_calibration = detected_points
-    transform = build_pitch_transform(width, height, effective_calibration)
-    if transform.calibrated and not automatic_attempted:
-        calibration_quality = transform.quality
+    transform = build_pitch_transform(
+        width,
+        height,
+        effective_calibration,
+        pitch_length_m=pitch_length_m,
+        pitch_width_m=pitch_width_m,
+    )
+    if transform.calibrated:
+        calibration_quality = min(calibration_quality, transform.quality) if automatic_attempted else transform.quality
     model = YOLO(model_path)
     class_ids = _model_trackable_class_ids(model)
     device_value, device_label = resolve_device(device)
@@ -492,9 +503,8 @@ def analyze_video(
                         continue
                     box = tracked.xyxy[index]
                     x1, y1, x2, y2 = box.astype(float).tolist()
-                    x_px = (x1 + x2) / 2.0
-                    y_px = y2
-                    x_m, y_m = transform.project(x_px, y_px)
+                    x_px, y_px = foot_contact_from_box((x1, y1, x2, y2))
+                    x_m, y_m, coordinate_valid, coordinate_confidence = transform.project_validated(x_px, y_px)
                     class_id = int(tracked.class_id[index]) if tracked.class_id is not None else None
                     names = getattr(model, "names", {}) or {}
                     class_name = _model_class_name(names, class_id)
@@ -518,6 +528,8 @@ def analyze_video(
                             "y_px": round(y_px, 2),
                             "x_m": round(x_m, 4),
                             "y_m": round(y_m, 4),
+                            "coordinate_valid": bool(coordinate_valid),
+                            "coordinate_confidence": round(float(coordinate_confidence), 4),
                             "confidence": round(float(tracked.confidence[index]) if tracked.confidence is not None else 0.0, 4),
                             "grass_score": round(_grass_contact_score(frame, x_px, y_px, x2 - x1), 4),
                         }
@@ -544,22 +556,30 @@ def analyze_video(
             attack_red=attack_red,
             halftime_s=halftime_s,
             switch_ends_at_halftime=switch_ends_at_halftime,
+            pitch_length_m=pitch_length_m,
         )
-        tracks["zone"] = [zone_name(x, y) for x, y in zip(tracks["x_m"], tracks["y_m"])]
+        tracks["zone"] = [
+            zone_name(x, y, pitch_length_m, pitch_width_m)
+            if bool(valid) and np.isfinite([x, y]).all()
+            else "Coordenada no válida"
+            for x, y, valid in zip(tracks["x_m"], tracks["y_m"], tracks["coordinate_valid"])
+        ]
         if set(tracks["role"]) == {"Jugador"}:
             warnings.append("El modelo solo distingue personas. Usa un detector de fútbol con clases para árbitro, linier y balón.")
         if not transform.calibrated:
             warnings.append("Las coordenadas están normalizadas al encuadre; calibra cuatro esquinas para interpretar metros y distancias.")
             if automatic_attempted:
                 warnings.append("La calibración automática no alcanzó confianza suficiente; utiliza la calibración manual.")
+        elif not transform.metric_valid:
+            warnings.append(
+                "La homografía tiene confianza baja; el mapa es orientativo y las distancias en metros están desactivadas."
+            )
         if tracks.loc[tracks["role"] == "Jugador", "team"].eq("Sin asignar").any():
             warnings.append("Algunos tracks no tienen suficiente color visible para asignarlos automáticamente a un equipo.")
 
     tracks = assign_tactical_roster(
         tracks,
-        corrections=corrections,
-        formation_blue=formation_blue,
-        formation_red=formation_red,
+        corrections=None,
         attack_blue=attack_blue,
         attack_red=attack_red,
         sample_stride=stride,
@@ -567,12 +587,49 @@ def analyze_video(
         calibrated=transform.calibrated,
         halftime_s=halftime_s,
         switch_ends_at_halftime=switch_ends_at_halftime,
+        pitch_length_m=pitch_length_m,
+        pitch_width_m=pitch_width_m,
+    )
+    tracks = apply_manual_assignments(tracks, corrections or CorrectionSet())
+    tracks = stabilize_trajectories(
+        tracks,
+        calibrated=transform.calibrated,
+        calibration_quality=transform.quality,
+        config=TrajectoryConfig(
+            pitch_length_m=float(pitch_length_m),
+            pitch_width_m=float(pitch_width_m),
+            max_interpolation_samples=3,
+        ),
     )
     roster_errors = validate_roster(tracks)
     if roster_errors:
         warnings.extend(roster_errors[:5])
-    summary = build_player_summary(tracks, fps / stride, transform.calibrated)
-    line_metrics = build_line_metrics(tracks) if transform.calibrated else build_line_metrics(tracks.iloc[0:0])
+    summary = build_player_summary(
+        tracks,
+        fps / stride,
+        transform.metric_valid,
+        pitch_length_m=pitch_length_m,
+        pitch_width_m=pitch_width_m,
+    )
+    correction_set = corrections or CorrectionSet()
+    line_frames = [
+        build_defensive_line_metrics(
+            tracks,
+            selection,
+            calibrated=transform.metric_valid,
+            pitch_length_m=pitch_length_m,
+            pitch_width_m=pitch_width_m,
+            base_attack_direction=attack_blue if selection.team == "Azul" else attack_red,
+            halftime_s=halftime_s,
+            switch_ends_at_halftime=switch_ends_at_halftime,
+        )
+        for selection in correction_set.defensive_lines
+    ]
+    line_metrics = (
+        pd.concat([frame for frame in line_frames if not frame.empty], ignore_index=True)
+        if any(not frame.empty for frame in line_frames)
+        else pd.DataFrame(columns=METRIC_COLUMNS)
+    )
     analysis_result = AnalysisResult(
         tracks=tracks,
         player_summary=summary,
@@ -582,9 +639,11 @@ def analyze_video(
         width=width,
         height=height,
         sample_stride=stride,
-        calibrated=transform.calibrated,
+        calibrated=transform.metric_valid,
         calibration_quality=calibration_quality if transform.calibrated else 0.0,
         homography=transform.matrix.tolist() if transform.matrix is not None else None,
+        pitch_length_m=float(pitch_length_m),
+        pitch_width_m=float(pitch_width_m),
         device=device_label,
         source_name=source_name or Path(path).name,
         warnings=warnings,
@@ -614,6 +673,8 @@ def result_json(result: AnalysisResult) -> str:
         "calibrated": result.calibrated,
         "calibration_quality": getattr(result, "calibration_quality", 0.0),
         "homography": getattr(result, "homography", None),
+        "pitch_length_m": getattr(result, "pitch_length_m", 105.0),
+        "pitch_width_m": getattr(result, "pitch_width_m", 68.0),
         "device": getattr(result, "device", "CPU"),
         "warnings": result.warnings,
         "tracks": result.tracks.to_dict(orient="records"),

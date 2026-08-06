@@ -9,61 +9,31 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from .metrics import _one_dimensional_kmeans
 from .config import MIN_PLAYER_GRASS_SCORE
+from .corrections import DefensiveLineSelection
 
 TEAM_BGR = {"Azul": (237, 128, 47), "Rojo": (87, 87, 235), "Sin asignar": (160, 160, 160)}
 OFFICIAL_BGR = (35, 35, 35)
 BALL_BGR = (50, 200, 240)
-LINE_NAMES = {
-    3: ["DEF", "MED", "ATA"],
-    4: ["DEF", "MED-DEF", "MED-ATA", "ATA"],
-}
+def _manual_line_rows(rows: pd.DataFrame, selection: DefensiveLineSelection) -> pd.DataFrame:
+    """Return only coach-selected defenders, preserving the chosen order."""
 
-
-def _line_groups(rows: pd.DataFrame, num_lines: int) -> list[tuple[str, int, str, pd.DataFrame, float]]:
-    if rows.empty:
-        return []
-    players = rows[rows["role"] == "Jugador"].copy()
-    if "status" in players:
-        players = players[players["status"].eq("visible")]
-    players = players[players["team"].isin(["Azul", "Rojo", "Sin asignar"])]
-    # Do not let people detected in the stands, advertising boards or the
-    # bottom edge of a broadcast crop create tactical lines across the frame.
-    players = players[
-        players["x_m"].between(2.0, 103.0)
-        & players["y_m"].between(3.0, 65.0)
-        & players["confidence"].ge(0.25)
-        & players.get("grass_score", pd.Series(1.0, index=players.index)).ge(MIN_PLAYER_GRASS_SCORE)
-    ]
-    groups: list[tuple[str, int, str, pd.DataFrame, float]] = []
-    if "tactical_role" in players.columns:
-        role_names = ["Defensa", "Centrocampista", "Delantero"]
-        role_labels = {"Defensa": "DEF", "Centrocampista": "MED", "Delantero": "ATA"}
-        for team, team_rows in players.groupby("team", sort=True):
-            for line_index, tactical_role in enumerate(role_names):
-                members = team_rows[team_rows["tactical_role"].eq(tactical_role)].sort_values("y_m")
-                if len(members) >= 2:
-                    groups.append((
-                        str(team), line_index, role_labels[tactical_role],
-                        members, float(members["x_m"].median()),
-                    ))
-        return groups
-    labels = LINE_NAMES.get(num_lines, [f"L{index + 1}" for index in range(num_lines)])
-    for team, group in players.groupby("team", sort=True):
-        group = group.sort_values("confidence", ascending=False).drop_duplicates("track_id").head(11)
-        if len(group) < num_lines:
+    if rows.empty or not selection.visible:
+        return rows.iloc[0:0].copy()
+    identity = "internal_id" if "internal_id" in rows else "track_id"
+    selected: list[pd.Series] = []
+    for order, internal_id in enumerate(selection.track_ids):
+        candidates = rows[
+            pd.to_numeric(rows[identity], errors="coerce").eq(int(internal_id))
+            & rows.get("status", pd.Series("visible", index=rows.index)).isin(["visible", "interpolated"])
+        ]
+        if candidates.empty:
             continue
-        centers = _one_dimensional_kmeans(group["x_m"].to_numpy(dtype=float), k=num_lines)
-        if len(centers) != num_lines:
-            continue
-        values = group["x_m"].to_numpy(dtype=float)
-        assignments = np.argmin(np.abs(values[:, None] - centers[None, :]), axis=1)
-        for line_index, center in enumerate(centers):
-            members = group.iloc[np.where(assignments == line_index)[0]].sort_values("y_px")
-            if len(members) >= 1:
-                groups.append((str(team), line_index, labels[line_index], members, float(center)))
-    return groups
+        row = candidates.sort_values("confidence", ascending=False).iloc[0].copy()
+        row["defensive_order"] = order
+        row["defensive_label"] = selection.order_labels[order]
+        selected.append(row)
+    return pd.DataFrame(selected).sort_values("defensive_order") if selected else rows.iloc[0:0].copy()
 
 
 def _bgr(team: str, role: str) -> tuple[int, int, int]:
@@ -80,10 +50,9 @@ def _label(row: pd.Series) -> str:
         value = row.get("slot_number")
         if pd.notna(value):
             prefix = "~" if str(row.get("status", "visible")) == "interpolated" else ""
-            role = str(row.get("tactical_role", "Desconocido"))
-            role_short = {"Portero": "POR", "Defensa": "DEF", "Centrocampista": "MED", "Delantero": "ATA"}.get(role, "?")
+            position = str(row.get("tactical_position", "Sin asignar"))
             internal = int(row.get("internal_id", row.get("track_id", 0)))
-            return f"{prefix}{int(value)} {role_short} ID{internal}"
+            return f"{prefix}{int(value)} {position} ID{internal}"
         return "?"
     if role == "Arbitro":
         return "A"
@@ -103,7 +72,13 @@ def _draw_legend(frame: np.ndarray) -> None:
         x += 105
 
 
-def _draw_mini_map(frame: np.ndarray, rows: pd.DataFrame) -> None:
+def _draw_mini_map(
+    frame: np.ndarray,
+    rows: pd.DataFrame,
+    defensive_lines: list[DefensiveLineSelection],
+    pitch_length_m: float,
+    pitch_width_m: float,
+) -> None:
     import cv2
 
     height, width = frame.shape[:2]
@@ -118,11 +93,23 @@ def _draw_mini_map(frame: np.ndarray, rows: pd.DataFrame) -> None:
         if str(row.get("role")) != "Jugador" or str(row.get("team")) not in {"Azul", "Rojo"}:
             continue
         x_m, y_m = float(row["x_m"]), float(row["y_m"])
-        if not (0 <= x_m <= 105 and 0 <= y_m <= 68):
+        if not (0 <= x_m <= pitch_length_m and 0 <= y_m <= pitch_width_m):
             continue
-        x = left + int(x_m / 105 * map_width)
-        y = top + int(y_m / 68 * map_height)
+        x = left + int(x_m / pitch_length_m * map_width)
+        y = top + int(y_m / pitch_width_m * map_height)
         cv2.circle(frame, (x, y), 5, _bgr(str(row["team"]), "Jugador"), -1, cv2.LINE_AA)
+    for selection in defensive_lines:
+        members = _manual_line_rows(rows, selection)
+        points = [
+            (
+                left + int(float(row.x_m) / pitch_length_m * map_width),
+                top + int(float(row.y_m) / pitch_width_m * map_height),
+            )
+            for row in members.itertuples()
+            if 0 <= float(row.x_m) <= pitch_length_m and 0 <= float(row.y_m) <= pitch_width_m
+        ]
+        if len(points) >= 2:
+            cv2.polylines(frame, [np.asarray(points, dtype=np.int32)], False, _bgr(selection.team, "Jugador"), 3, cv2.LINE_AA)
 
 
 def render_annotated_video(
@@ -131,10 +118,12 @@ def render_annotated_video(
     output_path: str | Path,
     fps: float,
     sample_stride: int = 2,
-    num_lines: int = 3,
     calibrated: bool = False,
     max_frames: int | None = None,
     include_map: bool = False,
+    defensive_lines: list[DefensiveLineSelection] | None = None,
+    pitch_length_m: float = 105.0,
+    pitch_width_m: float = 68.0,
     progress_callback: Callable[[float, str], None] | None = None,
 ) -> Path:
     """Render boxes, player numbers, connected lines and line gaps.
@@ -158,7 +147,7 @@ def render_annotated_video(
     if "grass_score" in source:
         player_mask &= source["grass_score"].ge(MIN_PLAYER_GRASS_SCORE)
     if calibrated:
-        player_mask &= source["x_m"].between(-1.5, 106.5) & source["y_m"].between(-1.5, 69.5)
+        player_mask &= source["x_m"].between(-1.5, pitch_length_m + 1.5) & source["y_m"].between(-1.5, pitch_width_m + 1.5)
     numbered_players = source[player_mask].copy()
     non_players = source[source["role"] != "Jugador"].copy()
     overlay_rows = pd.concat([numbered_players, non_players], ignore_index=True, sort=False)
@@ -201,28 +190,22 @@ def render_annotated_video(
             current = last_frame_rows if last_known_frame is not None and frame_index - last_known_frame <= max_hold_frames else pd.DataFrame()
             if not current.empty:
                 _draw_legend(frame)
-                # Draw tactical connections first so boxes and labels stay on top.
-                for team, line_index, line_name, members, center_x in _line_groups(current, num_lines):
-                    points = []
-                    for _, row in members.iterrows():
-                        if pd.isna(row.get("x_px")) or pd.isna(row.get("y_px")):
-                            continue
-                        points.append((int(float(row["x_px"])), int(float(row["y_px"]))))
+                # Draw only defensive lines explicitly selected by the coach.
+                for line_index, selection in enumerate(defensive_lines or []):
+                    members = _manual_line_rows(current, selection)
+                    points = [
+                        (int(float(row.x_px)), int(float(row.y_px)))
+                        for row in members.itertuples()
+                        if pd.notna(row.x_px) and pd.notna(row.y_px)
+                    ]
                     if len(points) >= 2:
-                        cv2.polylines(frame, [np.asarray(points, dtype=np.int32)], False, _bgr(team, "Jugador"), 4, cv2.LINE_AA)
-                    cv2.putText(frame, f"{team} {line_name}", (20 + line_index * 135, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, _bgr(team, "Jugador"), 2, cv2.LINE_AA)
-
-                if calibrated:
-                    centers_by_team: dict[str, list[float]] = {}
-                    for team, _, _, _, center_x in _line_groups(current, num_lines):
-                        centers_by_team.setdefault(team, []).append(center_x)
-                    for team, centers in centers_by_team.items():
-                        centers = sorted(set(centers))
-                        gaps = [centers[index + 1] - centers[index] for index in range(len(centers) - 1)]
-                        if not gaps:
-                            continue
-                        label = f"{team} · Distancia estimada {'/'.join(f'{gap:.1f}m' for gap in gaps)}"
-                        cv2.putText(frame, label, (20, height - 70 - 28 * list(centers_by_team).index(team)), cv2.FONT_HERSHEY_SIMPLEX, 0.62, _bgr(team, "Jugador"), 2, cv2.LINE_AA)
+                        cv2.polylines(frame, [np.asarray(points, dtype=np.int32)], False, _bgr(selection.team, "Jugador"), 4, cv2.LINE_AA)
+                    cv2.putText(frame, f"{selection.team} · defensa manual", (20, 35 + line_index * 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, _bgr(selection.team, "Jugador"), 2, cv2.LINE_AA)
+                    if calibrated and len(members) >= 2:
+                        values = members[["x_m", "y_m"]].to_numpy(float)
+                        distances = np.hypot(np.diff(values[:, 0]), np.diff(values[:, 1]))
+                        label = "Distancia estimada " + " / ".join(f"{value:.1f} m" for value in distances)
+                        cv2.putText(frame, label, (20, height - 70 - line_index * 28), cv2.FONT_HERSHEY_SIMPLEX, 0.58, _bgr(selection.team, "Jugador"), 2, cv2.LINE_AA)
 
                 for _, row in current.iterrows():
                     if pd.isna(row.get("x1_px")) or pd.isna(row.get("y1_px")):
@@ -237,9 +220,15 @@ def render_annotated_video(
                     if role == "Jugador":
                         cv2.circle(frame, (int(float(row["x_px"])), int(float(row["y_px"]))), 5, color, -1, cv2.LINE_AA)
                 if include_map and calibrated:
-                    _draw_mini_map(frame, current)
+                    _draw_mini_map(
+                        frame,
+                        current,
+                        defensive_lines or [],
+                        pitch_length_m,
+                        pitch_width_m,
+                    )
 
-            footer = "Fútbol 2D · líneas y distancias estimadas" + (" · coordenadas normalizadas" if not calibrated else "")
+            footer = "Fútbol 2D · decisiones tácticas manuales" + (" · coordenadas no métricas" if not calibrated else "")
             cv2.putText(frame, footer, (20, height - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(frame, footer, (20, height - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (30, 30, 30), 1, cv2.LINE_AA)
             writer.write(frame)

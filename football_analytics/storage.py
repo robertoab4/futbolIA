@@ -72,10 +72,20 @@ def ball_intervals_path(video_path: str | Path, team: str | None = None) -> Path
     return output_directory(video_path, team=team) / f"zonas_balon_{key}.json"
 
 
-def save_calibration(video_path: str | Path, points_json: str, team: str | None = None) -> Path:
+def save_calibration(
+    video_path: str | Path,
+    points_json: str,
+    team: str | None = None,
+    pitch_length_m: float = 105.0,
+    pitch_width_m: float = 68.0,
+) -> Path:
     from .geometry import parse_calibration_correspondences
 
-    correspondences = parse_calibration_correspondences(points_json)
+    correspondences = parse_calibration_correspondences(
+        points_json,
+        pitch_length_m=pitch_length_m,
+        pitch_width_m=pitch_width_m,
+    )
     if correspondences is None:
         raise ValueError("No hay puntos de calibración que guardar.")
     image_points, field_points = correspondences
@@ -84,6 +94,8 @@ def save_calibration(video_path: str | Path, points_json: str, team: str | None 
         json.dumps({
             "method": "manual",
             "quality": 1.0,
+            "pitch_length_m": float(pitch_length_m),
+            "pitch_width_m": float(pitch_width_m),
             "image_points": image_points,
             "field_points": field_points,
         }, ensure_ascii=False, indent=2),
@@ -126,6 +138,8 @@ def save_analysis_cache(key: str, result: AnalysisResult, team: str | None = Non
         "calibrated": result.calibrated,
         "calibration_quality": getattr(result, "calibration_quality", 0.0),
         "homography": getattr(result, "homography", None),
+        "pitch_length_m": getattr(result, "pitch_length_m", 105.0),
+        "pitch_width_m": getattr(result, "pitch_width_m", 68.0),
         "device": result.device,
         "source_name": result.source_name,
         "club_team": team_name(team) if team else None,
@@ -154,6 +168,8 @@ def load_analysis_cache(key: str, team: str | None = None) -> AnalysisResult | N
         calibrated=bool(metadata["calibrated"]),
         calibration_quality=float(metadata.get("calibration_quality", 0.0)),
         homography=metadata.get("homography"),
+        pitch_length_m=float(metadata.get("pitch_length_m", 105.0)),
+        pitch_width_m=float(metadata.get("pitch_width_m", 68.0)),
         device=str(metadata.get("device", "CPU")),
         source_name=str(metadata.get("source_name", "video")),
         warnings=list(metadata.get("warnings", [])),
@@ -178,7 +194,12 @@ def export_analysis_bundle(
     positions.to_csv(files["positions_csv"], index=False, encoding="utf-8-sig")
     result.player_summary.to_csv(files["summary_csv"], index=False, encoding="utf-8-sig")
     result.line_metrics.to_csv(files["lines_csv"], index=False, encoding="utf-8-sig")
-    build_quick_measurements(result.tracks, result.calibrated).to_csv(
+    build_quick_measurements(
+        result.tracks,
+        result.calibrated,
+        pitch_length_m=result.pitch_length_m,
+        pitch_width_m=result.pitch_width_m,
+    ).to_csv(
         files["measurements_csv"], index=False, encoding="utf-8-sig"
     )
     payload = json.loads(result_json(result))

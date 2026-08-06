@@ -22,6 +22,8 @@ class PitchTransform:
 
     image_width: int
     image_height: int
+    pitch_length_m: float = PITCH_LENGTH_M
+    pitch_width_m: float = PITCH_WIDTH_M
     matrix: np.ndarray | None = None
     calibrated: bool = False
     quality: float = 0.0
@@ -29,8 +31,8 @@ class PitchTransform:
     def project(self, x_px: float, y_px: float) -> tuple[float, float]:
         if self.matrix is None:
             return (
-                float(np.clip(x_px / max(self.image_width, 1), 0, 1) * PITCH_LENGTH_M),
-                float(np.clip(y_px / max(self.image_height, 1), 0, 1) * PITCH_WIDTH_M),
+                float(np.clip(x_px / max(self.image_width, 1), 0, 1) * self.pitch_length_m),
+                float(np.clip(y_px / max(self.image_height, 1), 0, 1) * self.pitch_width_m),
             )
 
         point = np.array([x_px, y_px, 1.0], dtype=np.float64)
@@ -42,6 +44,55 @@ class PitchTransform:
             float(projected[0]),
             float(projected[1]),
         )
+
+    @property
+    def metric_valid(self) -> bool:
+        """Whether distances may be presented as estimated metres."""
+
+        return bool(self.calibrated and self.matrix is not None and self.quality >= 0.55)
+
+    def in_bounds(self, x_m: float, y_m: float, margin_m: float = 0.0) -> bool:
+        return (
+            -float(margin_m) <= float(x_m) <= self.pitch_length_m + float(margin_m)
+            and -float(margin_m) <= float(y_m) <= self.pitch_width_m + float(margin_m)
+        )
+
+    def clamp(self, x_m: float, y_m: float) -> tuple[float, float]:
+        return (
+            float(np.clip(float(x_m), 0.0, self.pitch_length_m)),
+            float(np.clip(float(y_m), 0.0, self.pitch_width_m)),
+        )
+
+    def project_validated(
+        self,
+        x_px: float,
+        y_px: float,
+        margin_m: float = 1.5,
+    ) -> tuple[float, float, bool, float]:
+        """Project, reject impossible coordinates and return confidence.
+
+        The normalized fallback remains useful for a relative 2D view, but its
+        metric confidence is always zero so callers cannot accidentally label
+        it as metres.
+        """
+
+        x_m, y_m = self.project(x_px, y_px)
+        if not np.isfinite([x_m, y_m]).all():
+            return float("nan"), float("nan"), False, 0.0
+        if not self.calibrated:
+            return x_m, y_m, True, 0.0
+        valid = self.in_bounds(x_m, y_m, margin_m=margin_m)
+        if not valid:
+            return x_m, y_m, False, 0.0
+        clipped_x, clipped_y = self.clamp(x_m, y_m)
+        edge_distance = min(
+            clipped_x,
+            self.pitch_length_m - clipped_x,
+            clipped_y,
+            self.pitch_width_m - clipped_y,
+        )
+        edge_factor = float(np.clip(0.75 + edge_distance / 20.0, 0.75, 1.0))
+        return clipped_x, clipped_y, True, float(self.quality * edge_factor)
 
 
 def _perspective_matrix(source: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -91,6 +142,8 @@ def parse_calibration(value: str | list[list[float]] | None) -> list[list[float]
 
 def parse_calibration_correspondences(
     value: str | list[list[float]] | dict[str, Any] | None,
+    pitch_length_m: float = PITCH_LENGTH_M,
+    pitch_width_m: float = PITCH_WIDTH_M,
 ) -> tuple[list[list[float]], list[list[float]]] | None:
     """Parse image/field correspondences or the legacy four-corner format."""
 
@@ -106,7 +159,12 @@ def parse_calibration_correspondences(
         image_points = parse_calibration(payload)
         if image_points is None:
             return None
-        field_points = [[0.0, 0.0], [PITCH_LENGTH_M, 0.0], [PITCH_LENGTH_M, PITCH_WIDTH_M], [0.0, PITCH_WIDTH_M]]
+        field_points = [
+            [0.0, 0.0],
+            [float(pitch_length_m), 0.0],
+            [float(pitch_length_m), float(pitch_width_m)],
+            [0.0, float(pitch_width_m)],
+        ]
         return image_points, field_points
     if not isinstance(payload, dict):
         raise ValueError("La calibración debe ser una lista de cuatro esquinas o un objeto con puntos de imagen y campo.")
@@ -130,12 +188,25 @@ def build_pitch_transform(
     image_width: int,
     image_height: int,
     image_points: str | list[list[float]] | dict[str, Any] | None = None,
+    pitch_length_m: float = PITCH_LENGTH_M,
+    pitch_width_m: float = PITCH_WIDTH_M,
 ) -> PitchTransform:
     """Create a normalized or calibrated image-to-pitch transform."""
 
-    correspondences = parse_calibration_correspondences(image_points)
+    if float(pitch_length_m) <= 0 or float(pitch_width_m) <= 0:
+        raise ValueError("Las dimensiones del terreno deben ser positivas.")
+    correspondences = parse_calibration_correspondences(
+        image_points,
+        pitch_length_m=pitch_length_m,
+        pitch_width_m=pitch_width_m,
+    )
     if not correspondences:
-        return PitchTransform(image_width=image_width, image_height=image_height)
+        return PitchTransform(
+            image_width=image_width,
+            image_height=image_height,
+            pitch_length_m=float(pitch_length_m),
+            pitch_width_m=float(pitch_width_m),
+        )
     image_values, field_values = correspondences
     src = np.asarray(image_values, dtype=np.float64)
     dst = np.asarray(field_values, dtype=np.float64)
@@ -143,11 +214,35 @@ def build_pitch_transform(
     homogeneous = np.column_stack([src, np.ones(len(src))])
     projected_h = (matrix @ homogeneous.T).T
     projected = projected_h[:, :2] / projected_h[:, 2:3]
+    if not np.isfinite(projected).all():
+        raise ValueError("La homografía produce coordenadas no finitas.")
     rmse = float(np.sqrt(np.mean(np.sum((projected - dst) ** 2, axis=1))))
-    quality = float(np.clip(1.0 - rmse / 3.0, 0.0, 1.0))
+    image_coverage = float(
+        np.clip(
+            np.ptp(src[:, 0]) * np.ptp(src[:, 1])
+            / max(float(image_width * image_height), 1.0),
+            0.0,
+            1.0,
+        )
+    )
+    field_coverage = float(
+        np.clip(
+            np.ptp(dst[:, 0]) * np.ptp(dst[:, 1])
+            / max(float(pitch_length_m * pitch_width_m), 1.0),
+            0.0,
+            1.0,
+        )
+    )
+    reprojection_score = float(np.clip(1.0 - rmse / 3.0, 0.0, 1.0))
+    # Four tightly grouped points can have zero reprojection error and still
+    # extrapolate disastrously. Coverage therefore contributes to confidence.
+    coverage_score = float(np.sqrt(image_coverage * field_coverage))
+    quality = float(np.clip(reprojection_score * (0.55 + 0.45 * coverage_score), 0.0, 1.0))
     return PitchTransform(
         image_width=image_width,
         image_height=image_height,
+        pitch_length_m=float(pitch_length_m),
+        pitch_width_m=float(pitch_width_m),
         matrix=matrix,
         calibrated=True,
         quality=quality,
@@ -160,7 +255,7 @@ def estimate_pitch_corners(frame: np.ndarray) -> tuple[list[list[float]] | None,
     The result is accepted only when a large, four-sided playing surface is
     visible. Broadcast crops that show only part of the pitch intentionally
     return no calibration instead of pretending that their image edges are the
-    105 × 68 m boundary.
+    complete configured field boundary.
     """
 
     try:
@@ -203,11 +298,16 @@ def estimate_pitch_corners(frame: np.ndarray) -> tuple[list[list[float]] | None,
     return [[float(x), float(y)] for x, y in (tl, tr, br, bl)], quality
 
 
-def zone_name(x_m: float, y_m: float) -> str:
+def zone_name(
+    x_m: float,
+    y_m: float,
+    pitch_length_m: float = PITCH_LENGTH_M,
+    pitch_width_m: float = PITCH_WIDTH_M,
+) -> str:
     """Return a coach-friendly 3x3 pitch zone label."""
 
     thirds = ("Defensivo", "Medio", "Ofensivo")
     lanes = ("Banda izquierda", "Carril central", "Banda derecha")
-    third = max(0, min(int(x_m / (PITCH_LENGTH_M / 3)), 2))
-    lane = max(0, min(int(y_m / (PITCH_WIDTH_M / 3)), 2))
+    third = max(0, min(int(x_m / (float(pitch_length_m) / 3)), 2))
+    lane = max(0, min(int(y_m / (float(pitch_width_m) / 3)), 2))
     return f"{thirds[third]} · {lanes[lane]}"

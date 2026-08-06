@@ -11,6 +11,7 @@ from typing import Callable
 
 import pandas as pd
 
+from .corrections import DefensiveLineSelection
 from .video_overlay import render_annotated_video
 
 
@@ -37,10 +38,12 @@ class RenderJobManager:
         output_path: str | Path,
         fps: float,
         sample_stride: int,
-        num_lines: int,
         calibrated: bool,
         max_frames: int | None,
         include_map: bool = False,
+        defensive_lines: list[DefensiveLineSelection] | None = None,
+        pitch_length_m: float = 105.0,
+        pitch_width_m: float = 68.0,
     ) -> str:
         job_id = uuid.uuid4().hex
         state: dict[str, object] = {
@@ -68,10 +71,12 @@ class RenderJobManager:
                     output_path,
                     fps=fps,
                     sample_stride=sample_stride,
-                    num_lines=num_lines,
                     calibrated=calibrated,
                     max_frames=max_frames,
                     include_map=include_map,
+                    defensive_lines=defensive_lines,
+                    pitch_length_m=pitch_length_m,
+                    pitch_width_m=pitch_width_m,
                     progress_callback=progress,
                 )
                 with self._lock:

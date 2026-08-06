@@ -16,8 +16,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from PIL import Image
 
-from football_analytics.geometry import PITCH_LENGTH_M, PITCH_WIDTH_M, parse_calibration_correspondences
-from football_analytics.animated_pitch import build_animated_pitch_html
+from football_analytics.geometry import parse_calibration_correspondences
 from football_analytics.ball_zones import (
     BallZoneInterval,
     build_ball_zone_timeline,
@@ -26,20 +25,36 @@ from football_analytics.ball_zones import (
     save_ball_intervals,
 )
 from football_analytics.corrections import (
+    DEFENSIVE_ORDER_TEMPLATES,
+    TACTICAL_POSITIONS,
+    CorrectionSet,
+    DefensiveLineSelection,
+    HeatmapSettings,
+    IdentityCorrection,
     PlayerCorrection,
+    apply_manual_assignments,
     build_role_correction_export,
     load_corrections,
     save_corrections,
 )
+from football_analytics.defensive_line import (
+    build_defensive_line_metrics,
+    defensive_interval_summary,
+    defensive_line_snapshot,
+    defensive_snapshot_metrics,
+)
 from football_analytics.club import ensure_club_workspace, team_directory, team_name
-from football_analytics.config import CENTRAL_WEIGHTS_DIR, DEFAULT_MODEL_PATH, MIN_PLAYER_GRASS_SCORE
-from football_analytics.interactive_video import build_interactive_video_html, prepare_static_video
+from football_analytics.config import CENTRAL_WEIGHTS_DIR, DEFAULT_MODEL_PATH
+from football_analytics.interactive_video import (
+    build_interactive_video_html,
+    prepare_static_tracking_data,
+    prepare_static_video,
+)
 from football_analytics.manual_annotation import build_manual_annotation_html
 from football_analytics.heatmaps import export_heatmap_png, heatmap_matrix, valid_heatmap_positions, visible_time_s
 from football_analytics.jobs import RenderJobManager
 from football_analytics.logging_config import configure_logging
-from football_analytics.metrics import build_heatmap, build_line_snapshot
-from football_analytics.measurements import build_quick_measurements
+from football_analytics.metrics import build_player_summary
 from football_analytics.pipeline import (
     PIPELINE_CACHE_VERSION,
     AnalysisResult,
@@ -59,7 +74,7 @@ from football_analytics.storage import (
     save_calibration,
     video_fingerprint,
 )
-from football_analytics.tactics import build_tactical_lines
+from football_analytics.trajectory import valid_tactical_positions
 
 st.set_page_config(page_title="Fútbol 2D", page_icon="⚽", layout="wide")
 configure_logging(Path(__file__).resolve().parent)
@@ -135,128 +150,108 @@ def pitch_figure(
     selected_time: float | None = None,
     selected_track: int | None = None,
     show_heatmap: bool = False,
+    pitch_length_m: float = 105.0,
+    pitch_width_m: float = 68.0,
+    defensive_selection: DefensiveLineSelection | None = None,
+    attack_direction: str = "+x",
 ) -> go.Figure:
+    """Render the main 2D field without inferring any tactical line."""
+
+    length, width = float(pitch_length_m), float(pitch_width_m)
+    visual = valid_tactical_positions(tracks, minimum_confidence=0.20, include_estimated=True)
+    visual = visual[
+        visual.get("team", pd.Series(index=visual.index, dtype=object)).isin(["Azul", "Rojo"])
+        & pd.to_numeric(visual.get("x_m"), errors="coerce").between(0.0, length)
+        & pd.to_numeric(visual.get("y_m"), errors="coerce").between(0.0, width)
+    ].copy()
     fig = go.Figure()
-    visual_tracks = tracks.copy()
-    if not visual_tracks.empty:
-        visual_tracks = visual_tracks[
-            visual_tracks.get("role", pd.Series("Jugador", index=visual_tracks.index)).eq("Jugador")
-            & visual_tracks["team"].isin(["Azul", "Rojo"])
-            & visual_tracks["confidence"].ge(0.25)
-            & visual_tracks["x_m"].between(0, PITCH_LENGTH_M)
-            & visual_tracks["y_m"].between(0, PITCH_WIDTH_M)
-        ]
-        if "grass_score" in visual_tracks:
-            visual_tracks = visual_tracks[visual_tracks["grass_score"].ge(MIN_PLAYER_GRASS_SCORE)]
-        if "status" in visual_tracks:
-            visual_tracks = visual_tracks[visual_tracks["status"].isin(["visible", "interpolated"])]
-    if show_heatmap:
-        heatmap, x_edges, y_edges = build_heatmap(visual_tracks, selected_track)
-        fig.add_trace(
-            go.Heatmap(
-                x=(x_edges[:-1] + x_edges[1:]) / 2,
-                y=(y_edges[:-1] + y_edges[1:]) / 2,
-                z=heatmap,
-                colorscale=[[0, "rgba(255,255,255,0)"], [0.25, "#BFE3C0"], [1, "#F2994A"]],
-                showscale=False,
-                hovertemplate="x %{x:.1f} m · y %{y:.1f} m<br>observaciones %{z}<extra></extra>",
-            )
+    if show_heatmap and not visual.empty:
+        source = visual
+        if selected_track is not None:
+            identity = "internal_id" if "internal_id" in source else "track_id"
+            source = source[pd.to_numeric(source[identity], errors="coerce").eq(selected_track)]
+        matrix = heatmap_matrix(
+            source,
+            bins_x=84,
+            bins_y=54,
+            smoothing_sigma=1.8,
+            pitch_length_m=length,
+            pitch_width_m=width,
         )
+        fig.add_trace(go.Heatmap(
+            x=np.linspace(0, length, matrix.shape[1]),
+            y=np.linspace(0, width, matrix.shape[0]),
+            z=matrix,
+            colorscale=[[0, "rgba(255,255,255,0)"], [0.35, "#60a5fa"], [1, "#ef4444"]],
+            opacity=0.55,
+            showscale=True,
+            colorbar=dict(title="Densidad"),
+            hovertemplate="x %{x:.1f} · y %{y:.1f}<extra>Densidad</extra>",
+        ))
 
-    # Pitch outline, halfway line, centre circle and penalty areas.
+    penalty_top = min(13.84, width * 0.25)
+    penalty_bottom = width - penalty_top
+    penalty_depth = min(16.5, length * 0.18)
     shapes = [
-        dict(type="rect", x0=0, y0=0, x1=PITCH_LENGTH_M, y1=PITCH_WIDTH_M, line=dict(color="#143D2A", width=3), fillcolor="#E9F5E8", layer="below"),
-        dict(type="line", x0=PITCH_LENGTH_M / 2, y0=0, x1=PITCH_LENGTH_M / 2, y1=PITCH_WIDTH_M, line=dict(color="#6B8F71", width=2), layer="below"),
-        dict(type="circle", x0=PITCH_LENGTH_M / 2 - 9.15, y0=PITCH_WIDTH_M / 2 - 9.15, x1=PITCH_LENGTH_M / 2 + 9.15, y1=PITCH_WIDTH_M / 2 + 9.15, line=dict(color="#6B8F71", width=2), layer="below"),
-        dict(type="rect", x0=0, y0=13.84, x1=16.5, y1=54.16, line=dict(color="#6B8F71", width=2), fillcolor="rgba(0,0,0,0)", layer="below"),
-        dict(type="rect", x0=88.5, y0=13.84, x1=105, y1=54.16, line=dict(color="#6B8F71", width=2), fillcolor="rgba(0,0,0,0)", layer="below"),
+        dict(type="rect", x0=0, y0=0, x1=length, y1=width, line=dict(color="#143D2A", width=3), fillcolor="#E9F5E8", layer="below"),
+        dict(type="line", x0=length / 2, y0=0, x1=length / 2, y1=width, line=dict(color="#6B8F71", width=2), layer="below"),
+        dict(type="circle", x0=length / 2 - 9.15, y0=width / 2 - 9.15, x1=length / 2 + 9.15, y1=width / 2 + 9.15, line=dict(color="#6B8F71", width=2), layer="below"),
+        dict(type="rect", x0=0, y0=penalty_top, x1=penalty_depth, y1=penalty_bottom, line=dict(color="#6B8F71", width=2), layer="below"),
+        dict(type="rect", x0=length - penalty_depth, y0=penalty_top, x1=length, y1=penalty_bottom, line=dict(color="#6B8F71", width=2), layer="below"),
     ]
-    fig.update_layout(shapes=shapes)
-
-    if visual_tracks.empty:
-        display = visual_tracks
-    elif selected_time is not None:
-        source = visual_tracks.assign(time_distance=(visual_tracks["time_s"] - selected_time).abs())
-        nearest_frame = source.sort_values("time_distance").iloc[0]["frame"]
-        display = visual_tracks[visual_tracks["frame"] == nearest_frame]
+    if visual.empty:
+        display = visual
+    elif selected_time is None:
+        identity = "internal_id" if "internal_id" in visual else "track_id"
+        display = visual.sort_values("frame").groupby(["team", identity], as_index=False).tail(1)
     else:
-        display = visual_tracks.sort_values("frame").groupby("track_id", as_index=False).tail(1)
+        nearest_frame = visual.loc[(visual["time_s"].astype(float) - float(selected_time)).abs().idxmin(), "frame"]
+        display = visual[visual["frame"].eq(nearest_frame)].copy()
+
+    if defensive_selection is not None and selected_time is not None:
+        snapshot = defensive_line_snapshot(tracks, defensive_selection, time_s=selected_time)
+        if len(snapshot) >= 2:
+            for previous, current in zip(snapshot.iloc[:-1].itertuples(), snapshot.iloc[1:].itertuples()):
+                estimated = previous.status == "interpolated" or current.status == "interpolated"
+                fig.add_trace(go.Scatter(
+                    x=[previous.x_m, current.x_m], y=[previous.y_m, current.y_m],
+                    mode="lines", showlegend=False,
+                    line=dict(color=TEAM_COLORS.get(defensive_selection.team, "#334155"), width=5, dash="dash" if estimated else "solid"),
+                    hovertemplate="Línea defensiva manual<extra></extra>",
+                ))
 
     for team, group in display.groupby("team", sort=False):
-        fig.add_trace(
-            go.Scatter(
-                x=group["x_m"], y=group["y_m"], mode="markers+text",
-                name=team, text=[f"Nº {int(number)}" if pd.notna(number) else f"Track #{int(track_id)}" for track_id, number in zip(group["track_id"], group.get("slot_number", pd.Series(index=group.index)))], textposition="top center",
-                marker=dict(size=12, color=TEAM_COLORS.get(team, "#A0AEC0"), line=dict(color="white", width=1)),
-                customdata=np.stack([group["track_id"], group["confidence"]], axis=1),
-                hovertemplate="Track %{customdata[0]} · confianza %{customdata[1]:.2f}<br>x %{x:.1f} m · y %{y:.1f} m<extra></extra>",
-            )
-        )
+        identity = group.get("internal_id", group["track_id"])
+        numbers = group.get("slot_number", pd.Series(index=group.index, dtype=float))
+        positions = group.get("tactical_position", pd.Series("Sin asignar", index=group.index))
+        labels = [f"{int(number) if pd.notna(number) else '?'} · {position}" for number, position in zip(numbers, positions)]
+        customdata = np.column_stack([identity.astype(str), group["track_id"].astype(str), group["confidence"], positions.astype(str)])
+        estimated = group.get("status", pd.Series("visible", index=group.index)).eq("interpolated")
+        fig.add_trace(go.Scatter(
+            x=group["x_m"], y=group["y_m"], mode="markers+text", name=team,
+            text=labels, textposition="top center",
+            marker=dict(
+                size=np.where(estimated, 11, 14), color=TEAM_COLORS.get(team, "#A0AEC0"),
+                opacity=np.where(estimated, 0.42, 1.0),
+                symbol=np.where(estimated, "circle-open", "circle"),
+                line=dict(color="white", width=1.5),
+            ),
+            customdata=customdata,
+            hovertemplate="ID %{customdata[0]} · Track %{customdata[1]}<br>%{customdata[3]} · confianza %{customdata[2]:.2f}<br>x %{x:.1f} · y %{y:.1f}<extra></extra>",
+        ))
 
-    if selected_track is not None and not visual_tracks.empty:
-        path = visual_tracks[visual_tracks["track_id"] == selected_track].sort_values("frame")
+    if selected_track is not None and not visual.empty:
+        identity = "internal_id" if "internal_id" in visual else "track_id"
+        path = visual[pd.to_numeric(visual[identity], errors="coerce").eq(selected_track)].sort_values("frame")
         if not path.empty:
-            fig.add_trace(go.Scatter(x=path["x_m"], y=path["y_m"], mode="lines", name=f"Trayectoria #{selected_track}", line=dict(color="#111827", width=3), opacity=0.8))
+            fig.add_trace(go.Scatter(x=path["x_m"], y=path["y_m"], mode="lines", name=f"Trayectoria ID {selected_track}", line=dict(color="#111827", width=3), opacity=0.75))
 
-    fig.update_xaxes(range=[-8, PITCH_LENGTH_M + 8], title="Longitud del campo (m)", fixedrange=True)
-    fig.update_yaxes(range=[-8, PITCH_WIDTH_M + 8], title="Anchura del campo (m)", scaleanchor="x", scaleratio=1, fixedrange=True)
-    fig.update_layout(height=570, margin=dict(l=20, r=20, t=15, b=20), legend=dict(orientation="h", y=1.06), hovermode="closest")
+    arrow = "→" if attack_direction == "+x" else "←"
+    fig.add_annotation(x=length / 2, y=width + 3.5, text=f"Dirección de ataque {arrow}", showarrow=False, font=dict(size=13))
+    fig.update_layout(shapes=shapes, height=610, margin=dict(l=20, r=20, t=30, b=20), legend=dict(orientation="h", y=1.08), hovermode="closest")
+    fig.update_xaxes(range=[-4, length + 4], title="Longitud del campo", fixedrange=True)
+    fig.update_yaxes(range=[-4, width + 6], title="Anchura del campo", scaleanchor="x", scaleratio=1, fixedrange=True)
     return fig
-
-
-def line_figure(line_metrics: pd.DataFrame) -> go.Figure:
-    fig = go.Figure()
-    if line_metrics.empty:
-        fig.update_layout(title="Aún no hay suficientes jugadores para estimar líneas")
-        return fig
-    for team, group in line_metrics.groupby("team"):
-        fig.add_trace(go.Scatter(x=group["time_s"], y=group["distance_1_2_m"], mode="lines", name=f"{team} · 1–2", line=dict(color=TEAM_COLORS.get(team, "#A0AEC0"))))
-        fig.add_trace(go.Scatter(x=group["time_s"], y=group["distance_2_3_m"], mode="lines", name=f"{team} · 2–3", line=dict(color=TEAM_COLORS.get(team, "#A0AEC0"), dash="dot")))
-    fig.update_layout(height=340, margin=dict(l=20, r=20, t=35, b=20), xaxis_title="Tiempo (s)", yaxis_title="Distancia estimada entre líneas (m)", legend=dict(orientation="h", y=1.08))
-    return fig
-
-
-def connected_lines_figure(tracks: pd.DataFrame, selected_time: float, num_lines: int, calibrated: bool = False) -> tuple[go.Figure, pd.DataFrame]:
-    """Show the estimated defensive/middle/attacking lines on the pitch."""
-
-    fig = pitch_figure(tracks, selected_time, None, False)
-    tactical = build_tactical_lines(tracks, selected_time)
-    if not tactical.empty:
-        role_numbers = {"Defensa": 1, "Centrocampista": 2, "Delantero": 3}
-        snapshot = tactical.rename(columns={"tactical_role": "line_name", "line_depth_m": "line_center_x_m"}).copy()
-        snapshot["line_number"] = snapshot["line_name"].map(role_numbers)
-    else:
-        snapshot = build_line_snapshot(tracks, selected_time, num_lines=num_lines)
-    for (team, line_number, line_name), group in snapshot.groupby(["team", "line_number", "line_name"], sort=True):
-        group = group.sort_values("y_m")
-        fig.add_trace(
-            go.Scatter(
-                x=group["x_m"],
-                y=group["y_m"],
-                mode="lines+markers+text",
-                name=f"{team} · {line_name}",
-                text=[f"#{int(value)}" for value in group["track_id"]],
-                textposition="top center",
-                line=dict(color=TEAM_COLORS.get(team, "#94A3B8"), width=5, dash="solid" if line_number % 2 else "dot"),
-                marker=dict(size=10, color=TEAM_COLORS.get(team, "#94A3B8"), line=dict(color="white", width=1)),
-                hovertemplate=f"{team} · {line_name}<br>x %{{x:.1f}} m · y %{{y:.1f}} m<extra></extra>",
-            )
-        )
-    if not snapshot.empty and calibrated:
-        centers = snapshot.groupby(["team", "line_number", "line_name"], as_index=False)["line_center_x_m"].first()
-        for team, group in centers.groupby("team"):
-            ordered = group.sort_values("line_number")
-            for previous, current in zip(ordered.iloc[:-1].itertuples(), ordered.iloc[1:].itertuples()):
-                midpoint = (previous.line_center_x_m + current.line_center_x_m) / 2
-                fig.add_annotation(
-                    x=midpoint,
-                    y=PITCH_WIDTH_M + 3,
-                    text=f"{current.line_center_x_m - previous.line_center_x_m:.1f} m",
-                    showarrow=False,
-                    font=dict(size=11, color=TEAM_COLORS.get(team, "#334155")),
-                )
-    fig.update_layout(height=620, title=f"Líneas conectadas · instante {selected_time:.1f} s")
-    return fig, snapshot
 
 
 def save_uploaded_file(uploaded, club_team: str) -> Path:
@@ -414,6 +409,8 @@ def swapped_display_result(result: AnalysisResult, swap_teams: bool) -> Analysis
         calibrated=result.calibrated,
         calibration_quality=getattr(result, "calibration_quality", 0.0),
         homography=getattr(result, "homography", None),
+        pitch_length_m=getattr(result, "pitch_length_m", 105.0),
+        pitch_width_m=getattr(result, "pitch_width_m", 68.0),
         device=getattr(result, "device", "CPU"),
         source_name=result.source_name,
         warnings=result.warnings,
@@ -423,8 +420,12 @@ def swapped_display_result(result: AnalysisResult, swap_teams: bool) -> Analysis
 @st.fragment(run_every=1.0)
 def render_video_export_panel(result: AnalysisResult, source_path: Path, club_team: str) -> None:
     st.subheader("Vídeo anotado")
-    overlay_lines = st.selectbox("Líneas a conectar en el vídeo", [3, 4], index=0, key="overlay_lines")
     include_export_map = st.checkbox("Incluir mini mapa 2D", value=True, key="include_export_map")
+    corrections = load_corrections(correction_path(source_path, team=club_team))
+    if corrections.defensive_lines:
+        st.caption("El MP4 incluirá únicamente las líneas defensivas confirmadas manualmente.")
+    else:
+        st.caption("No hay línea defensiva manual; el MP4 no conectará jugadores automáticamente.")
     st.caption("El MP4 se genera en segundo plano: la pantalla ya no se oscurece ni queda bloqueada.")
     if st.button("Generar vídeo anotado", type="primary", key="render_annotated_video"):
         if not source_path.is_file():
@@ -436,9 +437,17 @@ def render_video_export_panel(result: AnalysisResult, source_path: Path, club_te
                 team=club_team,
             ) / f"{source_path.stem}_anotado.mp4"
             job_id = render_job_manager().submit(
-                source_path, result.tracks, annotated_path, result.fps, result.sample_stride,
-                overlay_lines, result.calibrated, result.total_frames,
-                include_export_map,
+                source_path,
+                result.tracks,
+                annotated_path,
+                result.fps,
+                result.sample_stride,
+                result.calibrated,
+                result.total_frames,
+                include_map=include_export_map,
+                defensive_lines=corrections.defensive_lines,
+                pitch_length_m=result.pitch_length_m,
+                pitch_width_m=result.pitch_width_m,
             )
             st.session_state["render_job_id"] = job_id
             st.session_state["annotated_video_path"] = str(annotated_path)
@@ -479,100 +488,414 @@ def render_video_export_panel(result: AnalysisResult, source_path: Path, club_te
         cols[1].caption("Archivo grande: usa la ruta mostrada en lugar de cargarlo de nuevo en el navegador.")
 
 
-def render_corrections(result: AnalysisResult, source_path: Path, club_team: str) -> None:
+def _apply_saved_corrections_live(result: AnalysisResult, corrections: CorrectionSet) -> None:
+    """Refresh metadata without running detection or tracking again."""
+
+    result.tracks = apply_manual_assignments(result.tracks, corrections)
+    result.player_summary = build_player_summary(
+        result.tracks,
+        result.fps / max(result.sample_stride, 1),
+        result.calibrated,
+        pitch_length_m=result.pitch_length_m,
+        pitch_width_m=result.pitch_width_m,
+    )
+    metric_frames = [
+        build_defensive_line_metrics(
+            result.tracks,
+            selection,
+            calibrated=result.calibrated,
+            pitch_length_m=result.pitch_length_m,
+            pitch_width_m=result.pitch_width_m,
+            base_attack_direction=corrections.attack_blue if selection.team == "Azul" else corrections.attack_red,
+            halftime_s=corrections.halftime_s,
+            switch_ends_at_halftime=corrections.switch_ends_at_halftime,
+        )
+        for selection in corrections.defensive_lines
+    ]
+    result.line_metrics = pd.concat(
+        [frame for frame in metric_frames if not frame.empty],
+        ignore_index=True,
+    ) if any(not frame.empty for frame in metric_frames) else result.line_metrics.iloc[0:0].copy()
+
+
+def render_tactical_position_editor(result: AnalysisResult, source_path: Path, club_team: str) -> None:
+    """Coach-owned tactical position and identity editor."""
+
     players = result.tracks[result.tracks["role"].eq("Jugador")].copy()
     if players.empty:
-        st.info("No hay tracks de jugadores que corregir.")
+        st.info("No hay jugadores detectados que editar.")
         return
     path = correction_path(source_path, team=club_team)
     corrections = load_corrections(path)
-    ids = sorted(int(value) for value in players["track_id"].unique())
+    identity_column = "internal_id" if "internal_id" in players else "track_id"
+    identities = sorted(int(value) for value in pd.to_numeric(players[identity_column], errors="coerce").dropna().unique())
     video_key = video_fingerprint(source_path)
+    st.subheader("Editar posiciones tácticas")
+    st.caption(
+        "La posición es una decisión del entrenador y tiene prioridad permanente sobre cualquier dato automático. "
+        "Guardar no vuelve a ejecutar YOLO."
+    )
     correction_time = st.slider(
-        "Instante para seleccionar una caja",
+        "Instante de edición",
         min_value=0.0,
         max_value=max(float(result.duration_s), 0.1),
         value=0.0,
-        step=max(0.1, 1.0 / max(result.fps, 1.0)),
-        key=f"correction_time_{video_key}",
-        help="Haz clic sobre una caja del frame. Después asigna equipo, número y rol en el formulario.",
+        step=max(0.04, 1.0 / max(result.fps, 1.0)),
+        key=f"tactical_edit_time_{video_key}",
     )
     frame_index = int(players.loc[(players["time_s"] - correction_time).abs().idxmin(), "frame"])
-    frame_rows = players[players["frame"].eq(frame_index)]
-    try:
-        correction_frame = read_video_frame(str(source_path), correction_time)
-        selection_event = st.plotly_chart(
-            role_correction_figure(correction_frame, frame_rows),
+    frame_rows = players[players["frame"].eq(frame_index)].copy()
+    selection_events: list[object] = []
+    video_column, map_column = st.columns(2)
+    with video_column:
+        try:
+            frame = read_video_frame(str(source_path), correction_time)
+            selection_events.append(st.plotly_chart(
+                role_correction_figure(frame, frame_rows),
+                width="stretch",
+                key=f"tactical_video_select_{video_key}",
+                on_select="rerun",
+                selection_mode="points",
+                config={"displayModeBar": False},
+            ))
+        except Exception as exc:
+            st.warning(f"No se pudo mostrar el frame seleccionable: {exc}")
+    with map_column:
+        selection_events.append(st.plotly_chart(
+            pitch_figure(
+                result.tracks,
+                correction_time,
+                pitch_length_m=result.pitch_length_m,
+                pitch_width_m=result.pitch_width_m,
+            ),
             width="stretch",
-            key=f"role_correction_boxes_{video_key}",
+            key=f"tactical_map_select_{video_key}",
             on_select="rerun",
             selection_mode="points",
             config={"displayModeBar": False},
-        )
-        st.caption("Haz clic en la caja o etiqueta del jugador que quieras corregir. Las cajas muestran el rol actual.")
-    except Exception as exc:
-        st.warning(f"No se pudo mostrar el frame seleccionable: {exc}")
-        selection_event = None
-    selected_from_plot = selected_track_from_plotly(selection_event)
-    selector_key = f"correction_track_{video_key}"
-    if selected_from_plot in ids:
-        st.session_state[selector_key] = selected_from_plot
-    if selector_key not in st.session_state or st.session_state[selector_key] not in ids:
-        st.session_state[selector_key] = ids[0]
-    selected = st.selectbox(
-        "Track seleccionado",
-        ids,
-        format_func=lambda value: f"Track #{value}",
-        key=selector_key,
-    )
-    last = players[players["track_id"].eq(selected)].sort_values("frame").iloc[-1]
+        ))
+    selector_key = f"tactical_identity_{video_key}"
+    for event in selection_events:
+        selected_from_plot = selected_track_from_plotly(event)
+        if selected_from_plot in identities:
+            st.session_state[selector_key] = selected_from_plot
+    if st.session_state.get(selector_key) not in identities:
+        st.session_state[selector_key] = identities[0]
+
+    def identity_label(value: int) -> str:
+        group = players[pd.to_numeric(players[identity_column], errors="coerce").eq(value)].sort_values("frame")
+        last = group.iloc[-1]
+        name = str(last.get("player_name") or "").strip()
+        team = str(last.get("team", "Sin asignar"))
+        number = last.get("slot_number")
+        return f"{name + ' · ' if name else ''}{team} · Nº {int(number) if pd.notna(number) else '?'} · ID {value}"
+
+    selected = st.selectbox("Jugador seleccionado", identities, format_func=identity_label, key=selector_key)
+    group = players[pd.to_numeric(players[identity_column], errors="coerce").eq(selected)].sort_values("frame")
+    last = group.iloc[-1]
     existing = corrections.by_track().get(selected)
-    teams = ["Azul", "Rojo"]
-    roles = ["Portero", "Defensa", "Centrocampista", "Delantero", "Desconocido"]
-    with st.form(f"correction_{selected}"):
-        team = st.selectbox("Equipo", teams, index=teams.index(existing.team if existing and existing.team else str(last["team"])) if (existing and existing.team or str(last["team"]) in teams) else 0)
-        number_default = int(existing.number if existing and existing.number else (last.get("slot_number") or 1))
-        number = st.number_input("Número táctico", min_value=1, max_value=11, value=number_default, step=1)
-        current_role = existing.tactical_role if existing and existing.tactical_role else str(last.get("tactical_role", "Desconocido"))
-        role = st.selectbox("Rol", roles, index=roles.index(current_role) if current_role in roles else 4)
-        goalkeeper = st.checkbox(
-            "Es portero",
-            value=bool(existing.goalkeeper if existing else number_default == 1 or current_role == "Portero"),
-            help="Al elegir Portero, el programa utilizará automáticamente el número táctico 1.",
+    default_team = existing.team if existing and existing.team else str(last.get("team", "Azul"))
+    default_team = default_team if default_team in {"Azul", "Rojo"} else "Azul"
+    default_number = int(existing.number) if existing and existing.number else int(last.get("slot_number") or 1)
+    default_position = existing.tactical_position if existing and existing.tactical_position else str(last.get("tactical_position", "Sin asignar"))
+    position_options = ["Sin asignar", *TACTICAL_POSITIONS]
+    if default_position not in position_options:
+        default_position = "Otra posición personalizada" if existing and existing.custom_position else "Sin asignar"
+    with st.form(f"tactical_assignment_{video_key}_{selected}", border=True):
+        left, middle, right = st.columns(3)
+        team = left.selectbox("Equipo", ["Azul", "Rojo"], index=["Azul", "Rojo"].index(default_team))
+        number = middle.number_input("Número táctico", 1, 11, default_number, 1)
+        position = right.selectbox("Posición táctica", position_options, index=position_options.index(default_position))
+        custom_position = st.text_input(
+            "Posición personalizada",
+            value=existing.custom_position if existing and existing.custom_position else "",
+            disabled=position != "Otra posición personalizada",
         )
-        merge_choices = [0] + [value for value in ids if value != selected]
-        merge_into = st.selectbox("Fusionar con otro track (opcional)", merge_choices, format_func=lambda value: "No fusionar" if value == 0 else f"Track #{value}")
-        locked = st.checkbox("Bloquear asignación", value=True if existing is None else existing.locked)
-        save = st.form_submit_button("Guardar corrección", type="primary")
-    if save:
-        is_goalkeeper = goalkeeper or role == "Portero"
+        name_column, shirt_column = st.columns(2)
+        player_name = name_column.text_input("Nombre (opcional)", value=existing.player_name if existing and existing.player_name else "")
+        shirt_number = shirt_column.text_input("Dorsal real (opcional)", value=existing.shirt_number if existing and existing.shirt_number else "")
+        goalkeeper = st.checkbox("Es portero", value=bool(existing.goalkeeper if existing else position == "Portero"))
+        locked = st.checkbox("Bloquear esta asignación", value=True if existing is None else bool(existing.locked))
+        save_assignment = st.form_submit_button("Guardar asignación", type="primary")
+    actions = st.columns(2)
+    remove_assignment = actions[0].button("Eliminar asignación", key=f"remove_assignment_{selected}")
+    if save_assignment:
+        is_goalkeeper = goalkeeper or position == "Portero"
         replacement = PlayerCorrection(
-            track_id=selected,
+            track_id=int(selected),
             team=team,
             number=1 if is_goalkeeper else int(number),
-            tactical_role="Portero" if is_goalkeeper else role,
+            tactical_position="Portero" if is_goalkeeper else (position if position != "Sin asignar" else None),
+            custom_position=custom_position.strip() or None,
+            player_name=player_name.strip() or None,
+            shirt_number=shirt_number.strip() or None,
             goalkeeper=is_goalkeeper,
-            merge_into=int(merge_into) if merge_into else None,
             locked=locked,
         )
-        corrections.players = [item for item in corrections.players if item.track_id != selected] + [replacement]
+        corrections.players = [item for item in corrections.players if int(item.track_id) != int(selected)] + [replacement]
         try:
             save_corrections(path, corrections)
-            st.success(f"Corrección guardada. Vuelve a analizar para aplicarla: {path}")
+            _apply_saved_corrections_live(result, corrections)
+            st.success(f"Asignación guardada y aplicada: {path}")
         except ValueError as exc:
             st.error(str(exc))
+    if remove_assignment:
+        corrections.players = [item for item in corrections.players if int(item.track_id) != int(selected)]
+        save_corrections(path, corrections)
+        _apply_saved_corrections_live(result, corrections)
+        st.success("Asignación eliminada.")
+
+    with st.expander("Corregir o fusionar identidades de tracking"):
+        st.write("Vincula un track fragmentado con la identidad correcta, opcionalmente solo durante un intervalo de frames.")
+        with st.form(f"identity_link_{video_key}"):
+            source_track = st.selectbox("Track de origen", sorted(int(value) for value in players["track_id"].unique()))
+            target_identity = st.selectbox("Identidad correcta", identities)
+            frame_columns = st.columns(2)
+            start_frame = frame_columns[0].number_input("Desde frame", min_value=0, value=0, step=1)
+            end_frame_value = frame_columns[1].number_input("Hasta frame (0 = final)", min_value=0, value=0, step=1)
+            save_link = st.form_submit_button("Guardar corrección de identidad")
+        if save_link:
+            link = IdentityCorrection(
+                source_track_id=int(source_track),
+                target_track_id=int(target_identity),
+                start_frame=int(start_frame),
+                end_frame=int(end_frame_value) if end_frame_value > 0 else None,
+            )
+            corrections.identity_corrections = [
+                item for item in corrections.identity_corrections
+                if not (item.source_track_id == link.source_track_id and item.start_frame == link.start_frame)
+            ] + [link]
+            try:
+                save_corrections(path, corrections)
+                _apply_saved_corrections_live(result, corrections)
+                st.success("Identidad corregida sin volver a procesar el vídeo.")
+            except ValueError as exc:
+                st.error(str(exc))
+        if corrections.identity_corrections:
+            st.dataframe(pd.DataFrame([vars(item) for item in corrections.identity_corrections]), hide_index=True, width="stretch")
+
     if corrections.players:
         st.dataframe(pd.DataFrame([vars(item) for item in corrections.players]), width="stretch", hide_index=True)
-        role_examples = build_role_correction_export(result.tracks, corrections)
-        if not role_examples.empty:
-            st.download_button(
-                "Descargar ejemplos de roles corregidos",
-                role_examples.to_csv(index=False).encode("utf-8-sig"),
-                file_name="ejemplos_roles_corregidos.csv",
-                mime="text/csv",
-                help="Exporta las posiciones y roles corregidos para validar o entrenar en el futuro un clasificador táctico separado.",
-            )
-        st.caption("Estas correcciones se aplican al volver a analizar el vídeo. No cambian las clases YOLO ni reentrenan automáticamente el detector de Roboflow.")
+        examples = build_role_correction_export(result.tracks, corrections)
+        if not examples.empty:
+            st.download_button("Descargar decisiones del entrenador", examples.to_csv(index=False).encode("utf-8-sig"), "asignaciones_tacticas.csv", "text/csv")
+
+
+def render_defensive_line_editor(result: AnalysisResult, source_path: Path, club_team: str) -> None:
+    """Create and inspect a coach-selected defensive line of 3, 4 or 5."""
+
+    players = result.tracks[result.tracks["role"].eq("Jugador")].copy()
+    if players.empty:
+        st.info("No hay jugadores para crear la línea defensiva.")
+        return
+    path = correction_path(source_path, team=club_team)
+    corrections = load_corrections(path)
+    identity_column = "internal_id" if "internal_id" in players else "track_id"
+    identities = sorted(int(value) for value in pd.to_numeric(players[identity_column], errors="coerce").dropna().unique())
+    labels: dict[int, str] = {}
+    for identity, group in players.groupby(identity_column):
+        row = group.sort_values("frame").iloc[-1]
+        labels[int(identity)] = f"{row.get('team', '?')} · Nº {int(row.slot_number) if pd.notna(row.get('slot_number')) else '?'} · ID {int(identity)} · {row.get('tactical_position', 'Sin asignar')}"
+    st.subheader("Línea defensiva")
+    st.caption("Solo se conectan los jugadores y el orden que tú confirmes; la posición momentánea no cambia la selección.")
+    team = st.selectbox("Equipo de la línea", ["Azul", "Rojo"], key="defensive_team")
+    team_identities = sorted(
+        int(value)
+        for value in pd.to_numeric(
+            players.loc[players["team"].eq(team), identity_column],
+            errors="coerce",
+        ).dropna().unique()
+    )
+    if len(team_identities) < 3:
+        st.warning(f"Solo hay {len(team_identities)} identidades asignadas a {team}; corrige primero los equipos.")
+        return
+    existing = corrections.defensive_line(team)
+    count = st.radio("Número de defensores", [3, 4, 5], horizontal=True, index=([3, 4, 5].index(len(existing.track_ids)) if existing else 1))
+    order = list(DEFENSIVE_ORDER_TEMPLATES[int(count)])
+    chosen: list[int] = []
+    columns = st.columns(int(count))
+    for index, role_name in enumerate(order):
+        default = existing.track_ids[index] if existing and len(existing.track_ids) == count and existing.track_ids[index] in team_identities else team_identities[min(index, len(team_identities) - 1)]
+        chosen.append(columns[index].selectbox(role_name, team_identities, index=team_identities.index(default), format_func=lambda value: labels.get(value, f"ID {value}"), key=f"defender_{team}_{count}_{index}"))
+    settings = st.columns(3)
+    visible = settings[0].checkbox("Mostrar línea", value=True if existing is None else existing.visible)
+    max_estimation = settings[1].number_input("Oclusión breve (frames)", 0, 30, existing.max_estimation_frames if existing else 6, 1)
+    large_gap = settings[2].number_input("Avisar separación mayor de (m)", 3.0, 40.0, float(existing.large_gap_m if existing else 15.0), 0.5)
+    actions = st.columns(2)
+    save_line = actions[0].button("Confirmar línea defensiva", type="primary", key=f"save_defensive_{team}")
+    delete_line = actions[1].button("Eliminar línea", key=f"delete_defensive_{team}")
+    if save_line:
+        selection = DefensiveLineSelection(team, [int(value) for value in chosen], order, visible, int(max_estimation), float(large_gap))
+        corrections.defensive_lines = [item for item in corrections.defensive_lines if item.team != team] + [selection]
+        try:
+            save_corrections(path, corrections)
+            _apply_saved_corrections_live(result, corrections)
+            st.success("Línea defensiva guardada para este partido.")
+            existing = selection
+        except ValueError as exc:
+            st.error(str(exc))
+    if delete_line:
+        corrections.defensive_lines = [item for item in corrections.defensive_lines if item.team != team]
+        save_corrections(path, corrections)
+        _apply_saved_corrections_live(result, corrections)
+        existing = None
+        st.success("Línea defensiva eliminada.")
+    if existing is None:
+        st.info("Confirma una selección para dibujar y medir la línea.")
+        return
+    instant = st.slider("Instante de consulta", 0.0, max(result.duration_s, 0.1), 0.0, max(0.04, 1.0 / max(result.fps, 1.0)), key=f"defense_time_{team}")
+    direction = corrections.attack_blue if team == "Azul" else corrections.attack_red
+    st.plotly_chart(pitch_figure(
+        result.tracks,
+        instant,
+        pitch_length_m=result.pitch_length_m,
+        pitch_width_m=result.pitch_width_m,
+        defensive_selection=existing,
+        attack_direction=direction,
+    ), width="stretch")
+    snapshot = defensive_line_snapshot(result.tracks, existing, time_s=instant)
+    instant_metrics = defensive_snapshot_metrics(
+        snapshot,
+        existing,
+        calibrated=result.calibrated,
+        pitch_length_m=result.pitch_length_m,
+        pitch_width_m=result.pitch_width_m,
+        attack_direction=direction,
+    )
+    if not result.calibrated:
+        st.warning("La línea se dibuja, pero las distancias quedan desactivadas hasta obtener una calibración válida.")
+    elif instant_metrics.empty:
+        st.info("No hay al menos dos defensores válidos en este instante.")
+    else:
+        st.dataframe(instant_metrics[["metric", "value_m", "estimated", "anomaly", "method"]], hide_index=True, width="stretch")
+    interval = st.slider("Intervalo para promedios", 0.0, max(result.duration_s, 0.1), (0.0, max(result.duration_s, 0.1)), max(0.1, result.sample_stride / max(result.fps, 1.0)), key=f"defense_interval_{team}")
+    metrics = build_defensive_line_metrics(
+        result.tracks,
+        existing,
+        calibrated=result.calibrated,
+        pitch_length_m=result.pitch_length_m,
+        pitch_width_m=result.pitch_width_m,
+        base_attack_direction=direction,
+        halftime_s=corrections.halftime_s,
+        switch_ends_at_halftime=corrections.switch_ends_at_halftime,
+        start_s=interval[0],
+        end_s=interval[1],
+    )
+    summary = defensive_interval_summary(metrics)
+    if not summary.empty:
+        st.subheader("Valores del intervalo")
+        st.dataframe(summary, hide_index=True, width="stretch")
+
+
+def render_heatmap_panel(result: AnalysisResult, source_path: Path, club_team: str) -> None:
+    """Configurable, validated heatmaps for players, teams and manual positions."""
+
+    if not result.calibrated:
+        st.warning("Los mapas de calor métricos están desactivados hasta que la calibración alcance confianza suficiente.")
+        return
+    corrections_path = correction_path(source_path, team=club_team)
+    corrections = load_corrections(corrections_path)
+    players = result.tracks[result.tracks["role"].eq("Jugador")].copy()
+    identity_column = "internal_id" if "internal_id" in players else "track_id"
+    identities = sorted(int(value) for value in pd.to_numeric(players[identity_column], errors="coerce").dropna().unique())
+    manual_positions = sorted(
+        value for value in players.get("tactical_position", pd.Series(dtype=object)).dropna().astype(str).unique()
+        if value != "Sin asignar"
+    )
+    scope = st.selectbox(
+        "Ámbito",
+        ["Un jugador", "Varios jugadores", "Equipo", "Posición táctica manual", "Todos los jugadores"],
+    )
+    selected_ids: list[int] = []
+    selected_team: str | None = None
+    selected_position: str | None = None
+    if scope == "Un jugador":
+        selected_ids = [st.selectbox("Jugador", identities, format_func=lambda value: f"ID {value}")]
+    elif scope == "Varios jugadores":
+        selected_ids = st.multiselect("Jugadores", identities, format_func=lambda value: f"ID {value}")
+    elif scope == "Equipo":
+        selected_team = st.selectbox("Equipo", ["Azul", "Rojo"])
+    elif scope == "Posición táctica manual":
+        if not manual_positions:
+            st.info("Aún no hay posiciones tácticas asignadas manualmente.")
+            return
+        selected_position = st.selectbox("Posición", manual_positions)
+    half = st.selectbox("Periodo", ["Partido completo", "Primera parte", "Segunda parte", "Intervalo manual"])
+    interval = (0.0, max(result.duration_s, 0.1))
+    if half == "Intervalo manual":
+        interval = st.slider("Intervalo", 0.0, max(result.duration_s, 0.1), interval, max(0.1, result.sample_stride / max(result.fps, 1.0)))
+    settings_columns = st.columns(4)
+    resolution_x = settings_columns[0].number_input("Resolución X", 16, 300, int(corrections.heatmap.resolution_x), 4)
+    smoothing = settings_columns[1].slider("Suavizado", 0.0, 10.0, float(corrections.heatmap.smoothing_sigma), 0.1)
+    opacity = settings_columns[2].slider("Opacidad", 0.05, 1.0, float(corrections.heatmap.opacity), 0.05)
+    minimum_confidence = settings_columns[3].slider("Confianza mínima", 0.0, 1.0, float(corrections.heatmap.minimum_confidence), 0.05)
+    normalization = st.selectbox(
+        "Normalización",
+        ["visible_time", "samples", "none"],
+        index=["visible_time", "samples", "none"].index(corrections.heatmap.normalization),
+        format_func=lambda value: {"visible_time": "Por tiempo visible", "samples": "Por número de muestras", "none": "Sin normalizar"}[value],
+    )
+    orient_to_attack = st.checkbox("Orientar siempre hacia la portería rival", value=corrections.heatmap.orient_to_attack)
+    resolution_y = max(10, int(round(int(resolution_x) * result.pitch_width_m / result.pitch_length_m)))
+    settings = HeatmapSettings(int(resolution_x), resolution_y, float(smoothing), float(opacity), float(minimum_confidence), normalization, orient_to_attack)
+    half_value = {"Primera parte": "first", "Segunda parte": "second"}.get(half, "all")
+    kwargs: dict[str, object] = {
+        "track_ids": selected_ids or None,
+        "team": selected_team,
+        "tactical_position": selected_position,
+        "minimum_confidence": minimum_confidence,
+        "pitch_length_m": result.pitch_length_m,
+        "pitch_width_m": result.pitch_width_m,
+        "halftime_s": corrections.halftime_s,
+        "half": half_value,
+        "orient_to_attack": orient_to_attack,
+        "attack_blue": corrections.attack_blue,
+        "attack_red": corrections.attack_red,
+        "switch_ends_at_halftime": corrections.switch_ends_at_halftime,
+    }
+    if half == "Intervalo manual":
+        kwargs["start_s"], kwargs["end_s"] = interval
+    try:
+        positions = valid_heatmap_positions(result.tracks, result.calibrated, **kwargs)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    st.caption(f"Muestras válidas: {len(positions):,} · tiempo visible aproximado: {visible_time_s(positions):.1f} s")
+    if positions.empty:
+        st.info("No hay posiciones válidas con estos filtros.")
+        return
+    st.plotly_chart(pitch_figure(
+        positions,
+        show_heatmap=True,
+        pitch_length_m=result.pitch_length_m,
+        pitch_width_m=result.pitch_width_m,
+    ), width="stretch")
+    if st.button("Guardar configuración y exportar mapa", type="primary", key="export_tactical_heatmap"):
+        corrections.heatmap = settings
+        save_corrections(corrections_path, corrections)
+        target = output_directory(source_path, st.session_state.get("analysis_key"), team=club_team)
+        png_path = export_heatmap_png(
+            positions,
+            target / "mapa_calor.png",
+            settings=settings,
+            pitch_length_m=result.pitch_length_m,
+            pitch_width_m=result.pitch_width_m,
+        )
+        positions.to_csv(target / "mapa_calor_datos.csv", index=False, encoding="utf-8-sig")
+        pd.DataFrame(heatmap_matrix(
+            positions,
+            bins_x=settings.resolution_x,
+            bins_y=settings.resolution_y,
+            normalization=settings.normalization,
+            smoothing_sigma=settings.smoothing_sigma,
+            pitch_length_m=result.pitch_length_m,
+            pitch_width_m=result.pitch_width_m,
+        )).to_csv(target / "mapa_calor_matriz.csv", index=False, encoding="utf-8-sig")
+        st.session_state["heatmap_png"] = str(png_path)
+    exported = Path(st.session_state.get("heatmap_png", ""))
+    if exported.is_file():
+        st.image(str(exported), caption=str(exported))
+        st.download_button("Descargar PNG", exported.read_bytes(), exported.name, "image/png")
 
 
 def render_ball_zones(result: AnalysisResult, source_path: Path, club_team: str) -> None:
@@ -610,240 +933,116 @@ def render_ball_zones(result: AnalysisResult, source_path: Path, club_team: str)
 
 
 def render_dashboard(result: AnalysisResult, source_path: Path, club_team: str) -> None:
-    st.success(f"Análisis terminado: {result.source_name}")
-    if result.warnings:
-        for warning in result.warnings:
-            st.warning(warning)
-
-    metric_cols = st.columns(6)
+    saved_correction_path = correction_path(source_path, team=club_team)
+    corrections = load_corrections(saved_correction_path)
+    _apply_saved_corrections_live(result, corrections)
+    st.success(f"Análisis 2D preparado: {result.source_name}")
+    for warning in result.warnings:
+        st.warning(warning)
     players = result.tracks[result.tracks["role"].eq("Jugador")]
     maximum_visible = int(players.groupby(["frame", "team"]).size().max()) if not players.empty else 0
-    metric_cols[0].metric("Duración", f"{result.duration_s:.1f} s")
-    metric_cols[1].metric("Máx. visibles/equipo", str(maximum_visible))
-    metric_cols[2].metric("Observaciones", f"{len(result.tracks):,}")
-    metric_cols[3].metric("Calibración", f"Métrica · {getattr(result, 'calibration_quality', 0.0):.0%}" if result.calibrated else "No métrica")
-    metric_cols[4].metric("Muestras", f"1/{result.sample_stride}")
-    metric_cols[5].metric("Inferencia", getattr(result, "device", "CPU"))
-
+    metrics = st.columns(6)
+    metrics[0].metric("Duración", f"{result.duration_s:.1f} s")
+    metrics[1].metric("Máx. visibles/equipo", str(maximum_visible))
+    metrics[2].metric("Observaciones válidas", f"{int(result.tracks.get('coordinate_valid', pd.Series(True, index=result.tracks.index)).sum()):,}")
+    metrics[3].metric("Calibración", f"Métrica · {result.calibration_quality:.0%}" if result.calibrated else f"No métrica · {result.calibration_quality:.0%}")
+    metrics[4].metric("Campo", f"{result.pitch_length_m:g} × {result.pitch_width_m:g} m")
+    metrics[5].metric("Inferencia", result.device)
     if result.tracks.empty:
         st.info("No hay datos que visualizar.")
         return
-
-    track_ids = sorted(int(value) for value in players["track_id"].unique())
-    time_max = float(result.tracks["time_s"].max())
-    controls = st.columns([1, 1])
-    player_labels: dict[int, str] = {}
-    for track_id, group in players.sort_values("frame").groupby("track_id"):
-        first = group.iloc[0]
-        team = str(first.get("team", "?"))
-        number = first.get("slot_number")
-        number_text = f"Nº {int(number)}" if pd.notna(number) else "sin número"
-        role = str(first.get("tactical_role", "Desconocido"))
-        player_labels[int(track_id)] = f"{team} · {number_text} · {role} · Track #{int(track_id)}"
-    player_options: list[object] = ["Todos"] + track_ids
-    selected_track_option = controls[0].selectbox(
-        "Jugador",
-        player_options,
-        format_func=lambda value: "Todos los jugadores" if value == "Todos" else player_labels.get(int(value), f"Track #{value}"),
-        help="Este selector filtra el mapa, el mapa de calor, la trayectoria y la tabla. Track es el identificador interno; Nº es el número táctico 1–11.",
+    identity_column = "internal_id" if "internal_id" in players else "track_id"
+    identities = sorted(int(value) for value in pd.to_numeric(players[identity_column], errors="coerce").dropna().unique())
+    selected_option = st.selectbox(
+        "Jugador destacado",
+        [None] + identities,
+        format_func=lambda value: "Todos los jugadores" if value is None else f"ID {value}",
+        help="El ID interno permanece estable cuando se guardan correcciones de identidad.",
     )
-    selected_track = None if selected_track_option == "Todos" else int(selected_track_option)
-    show_heatmap = controls[1].checkbox("Mostrar mapa de calor", value=False)
-    display_tracks = result.tracks
-    first_time = float(result.tracks["time_s"].min())
-
-    tab_video, tab_map, tab_players, tab_lines, tab_corrections, tab_ball, tab_data = st.tabs(
-        ["Vídeo interactivo", "Mapa 2D", "Jugadores", "Líneas tácticas", "Correcciones", "Balón", "Datos / exportación"]
-    )
-    with tab_video:
+    selected_track = int(selected_option) if selected_option is not None else None
+    tabs = st.tabs([
+        "Vídeo + mapa 2D",
+        "Mapa táctico 2D",
+        "Editar posiciones tácticas",
+        "Línea defensiva",
+        "Mapas de calor",
+        "Jugadores",
+        "Datos / exportación",
+    ])
+    with tabs[0]:
         try:
             _, video_url = prepare_static_video(source_path)
-            st.iframe(
-                build_interactive_video_html(
-                    result.tracks,
-                    video_url,
-                    result.fps,
-                    result.calibrated,
-                    homography=getattr(result, "homography", None),
-                ),
-                height=720,
-                width="stretch",
+            correction_version = saved_correction_path.stat().st_mtime_ns if saved_correction_path.is_file() else 0
+            _, tracking_url = prepare_static_tracking_data(
+                result.tracks,
+                f"{st.session_state.get('analysis_key', 'analysis')}-{correction_version}",
             )
+            st.iframe(build_interactive_video_html(
+                result.tracks,
+                video_url,
+                result.fps,
+                result.calibrated,
+                homography=result.homography,
+                defensive_lines=corrections.defensive_lines,
+                pitch_length_m=result.pitch_length_m,
+                pitch_width_m=result.pitch_width_m,
+                calibration_quality=result.calibration_quality,
+                attack_blue=corrections.attack_blue,
+                attack_red=corrections.attack_red,
+                halftime_s=corrections.halftime_s,
+                switch_ends_at_halftime=corrections.switch_ends_at_halftime,
+                data_url=tracking_url,
+            ), height=850, width="stretch")
         except Exception as exc:
             st.error(f"No se pudo preparar el reproductor interactivo: {exc}")
             st.video(str(source_path))
-    with tab_map:
-        st.iframe(
-            build_animated_pitch_html(
-                display_tracks,
-                fps=result.fps,
-                duration_s=result.duration_s,
-                selected_track=selected_track,
-                show_heatmap=show_heatmap,
-                calibrated=result.calibrated,
-            ),
-            height=650,
-            width="stretch",
-        )
-        st.caption("Solo aparecen detecciones visibles. Cada equipo utiliza números tácticos únicos del 1 al 11; no se inventan posiciones fuera de plano.")
-    with tab_players:
+    with tabs[1]:
+        map_time = st.slider("Instante del mapa", 0.0, max(result.duration_s, 0.1), 0.0, max(0.04, 1.0 / max(result.fps, 1.0)), key="main_map_time")
+        team_for_line = st.selectbox("Línea defensiva visible", ["Ninguna", "Azul", "Rojo"], key="main_map_line")
+        selection = corrections.defensive_line(team_for_line) if team_for_line in {"Azul", "Rojo"} else None
+        direction = corrections.attack_blue if team_for_line != "Rojo" else corrections.attack_red
+        map_event = st.plotly_chart(pitch_figure(
+            result.tracks,
+            map_time,
+            selected_track,
+            pitch_length_m=result.pitch_length_m,
+            pitch_width_m=result.pitch_width_m,
+            defensive_selection=selection,
+            attack_direction=direction,
+        ), width="stretch", on_select="rerun", selection_mode="points", key="main_2d_map")
+        clicked = selected_track_from_plotly(map_event)
+        if clicked is not None:
+            st.info(f"Jugador seleccionado en el mapa: ID {clicked}")
+        st.caption("Solo aparecen posiciones visibles o estimaciones breves. No se crean jugadores fuera de plano.")
+    with tabs[2]:
+        render_tactical_position_editor(result, source_path, club_team)
+    with tabs[3]:
+        render_defensive_line_editor(result, source_path, club_team)
+    with tabs[4]:
+        render_heatmap_panel(result, source_path, club_team)
+    with tabs[5]:
         table = result.player_summary.copy()
-        if selected_track is not None:
-            table = table[table["track_id"] == selected_track]
+        if selected_track is not None and "track_id" in table:
+            matching = players[pd.to_numeric(players[identity_column], errors="coerce").eq(selected_track)]["track_id"].unique()
+            table = table[table["track_id"].isin(matching)]
         st.dataframe(table, width="stretch", hide_index=True)
         if selected_track is not None:
-            st.plotly_chart(pitch_figure(result.tracks, None, selected_track, True), width="stretch")
-    with tab_lines:
-        line_controls = st.columns([1, 2])
-        num_lines = line_controls[0].selectbox("Número de líneas", [3, 4], index=0, help="3 = defensa/medio/ataque. 4 = defensa/medio defensivo/medio ofensivo/ataque.")
-        line_time = line_controls[1].slider("Instante para dibujar las líneas", min_value=0.0, max_value=max(time_max, 0.1), value=min(max(first_time, 0.0), max(time_max, 0.1)), step=max(0.1, 1.0 / max(result.fps, 1.0)), key="line_time")
-        line_fig, line_snapshot = connected_lines_figure(result.tracks, line_time, num_lines, result.calibrated)
-        st.plotly_chart(line_fig, width="stretch")
-        if line_snapshot.empty:
-            st.info("No hay suficientes jugadores visibles en este instante para construir las líneas.")
-        else:
-            readable = line_snapshot[["team", "line_number", "line_name", "track_id", "x_m", "y_m", "line_center_x_m"]].copy()
-            readable.columns = ["Equipo", "Nº línea", "Nombre", "Track", "x (m)", "y (m)", "Centro de línea x (m)"]
-            st.dataframe(readable, width="stretch", hide_index=True)
-        if result.calibrated:
-            quick = build_quick_measurements(
-                result.tracks[
-                    (result.tracks["time_s"] - line_time).abs()
-                    <= max(result.sample_stride / max(result.fps, 1.0), 0.05)
-                ],
-                calibrated=True,
-            )
-            if not quick.empty:
-                st.subheader("Mediciones rápidas")
-                st.dataframe(
-                    quick[["team", "metric", "distance_estimated_m", "method"]],
-                    width="stretch",
-                    hide_index=True,
-                )
-        if not result.calibrated:
-            st.warning("Las líneas se pueden visualizar, pero las separaciones en metros están desactivadas hasta calibrar el campo.")
-        with st.expander("¿Cómo se interpreta?"):
-            st.write("Cada color conecta únicamente jugadores del mismo equipo y línea táctica. Las distancias se consideran válidas solo cuando la calibración del campo es métrica.")
-        with st.expander("Evolución temporal de las distancias"):
-            st.plotly_chart(line_figure(result.line_metrics), width="stretch")
-            st.dataframe(result.line_metrics, width="stretch", hide_index=True)
-    with tab_corrections:
-        render_corrections(result, source_path, club_team)
-    with tab_ball:
-        render_ball_zones(result, source_path, club_team)
-    with tab_data:
-        export_files = export_analysis_bundle(
-            result,
-            source_path,
-            st.session_state.get("analysis_key"),
-            team=club_team,
-        )
-        st.info(f"Todos los resultados se guardan en: {next(iter(export_files.values())).parent}")
-        st.download_button(
-            "Descargar posiciones.csv",
-            export_files["positions_csv"].read_bytes(),
-            file_name="posiciones.csv",
-            mime="text/csv",
-        )
-        st.download_button(
-            "Descargar mediciones.csv",
-            export_files["measurements_csv"].read_bytes(),
-            file_name="mediciones.csv",
-            mime="text/csv",
-        )
-        st.subheader("Mapa de calor exportable")
-        if result.calibrated:
-            heat_scope = st.selectbox(
-                "Ámbito del mapa de calor",
-                ["Jugador seleccionado", "Equipo Azul", "Equipo Rojo", "Rol", "Todos"],
-                key="heat_scope",
-            )
-            heat_role = st.selectbox(
-                "Rol",
-                ["Portero", "Defensa", "Centrocampista", "Delantero"],
-                disabled=heat_scope != "Rol",
-                key="heat_role",
-            )
-            heat_interval = st.slider(
-                "Intervalo temporal",
-                min_value=0.0,
-                max_value=max(result.duration_s, 0.1),
-                value=(0.0, max(result.duration_s, 0.1)),
-                step=max(0.1, 1.0 / max(result.fps, 1.0)),
-                key="heat_interval",
-            )
-            normalize_heat = st.checkbox("Normalizar por tiempo visible", value=True, key="normalize_heat")
-            ball_zone_filter = st.selectbox(
-                "Filtrar por zona del balón",
-                ["Todas", "Izquierda", "Centro", "Derecha"],
-                key="heat_ball_zone",
-            )
-            if st.button("Generar PNG de mapa de calor", key="export_heatmap"):
-                kwargs: dict[str, object] = {"start_s": heat_interval[0], "end_s": heat_interval[1]}
-                if heat_scope == "Jugador seleccionado":
-                    if selected_track is None:
-                        st.error("Selecciona un jugador en el control superior.")
-                    else:
-                        kwargs["track_id"] = selected_track
-                elif heat_scope.startswith("Equipo"):
-                    kwargs["team"] = heat_scope.split()[-1]
-                elif heat_scope == "Rol":
-                    kwargs["tactical_role"] = heat_role
-                if heat_scope != "Jugador seleccionado" or selected_track is not None:
-                    heat_source = result.tracks
-                    if ball_zone_filter != "Todas":
-                        timeline = build_ball_zone_timeline(
-                            result.tracks,
-                            load_ball_intervals(ball_intervals_path(source_path, team=club_team)),
-                        )
-                        heat_source = filter_tracks_by_ball_zone(result.tracks, timeline, ball_zone_filter)
-                    positions = valid_heatmap_positions(heat_source, result.calibrated, **kwargs)
-                    heat_dir = next(iter(export_files.values())).parent
-                    png_path = export_heatmap_png(
-                        positions,
-                        heat_dir / "mapa_calor.png",
-                        normalize_by_visible_time=normalize_heat,
-                    )
-                    positions.to_csv(heat_dir / "mapa_calor_datos.csv", index=False, encoding="utf-8-sig")
-                    pd.DataFrame(heatmap_matrix(
-                        positions,
-                        normalize_by_visible_time=normalize_heat,
-                    )).to_csv(heat_dir / "mapa_calor_matriz.csv", index=False, encoding="utf-8-sig")
-                    st.session_state["heatmap_png"] = str(png_path)
-                    st.session_state["heatmap_visible_time_s"] = visible_time_s(positions)
-            heat_png = Path(st.session_state.get("heatmap_png", ""))
-            if heat_png.is_file():
-                st.image(str(heat_png), caption=str(heat_png))
-                st.caption(f"Tiempo visible utilizado: {st.session_state.get('heatmap_visible_time_s', 0.0):.1f} s")
-                st.download_button("Descargar mapa de calor PNG", heat_png.read_bytes(), heat_png.name, "image/png")
-                heat_data = heat_png.parent / "mapa_calor_datos.csv"
-                heat_matrix = heat_png.parent / "mapa_calor_matriz.csv"
-                heat_downloads = st.columns(2)
-                if heat_data.is_file():
-                    heat_downloads[0].download_button(
-                        "Descargar datos del mapa",
-                        heat_data.read_bytes(),
-                        heat_data.name,
-                        "text/csv",
-                    )
-                if heat_matrix.is_file():
-                    heat_downloads[1].download_button(
-                        "Descargar matriz del mapa",
-                        heat_matrix.read_bytes(),
-                        heat_matrix.name,
-                        "text/csv",
-                    )
-        else:
-            st.warning("Calibra el campo para generar un mapa de calor métrico exportable.")
+            st.plotly_chart(pitch_figure(
+                result.tracks,
+                selected_track=selected_track,
+                show_heatmap=True,
+                pitch_length_m=result.pitch_length_m,
+                pitch_width_m=result.pitch_width_m,
+            ), width="stretch")
+    with tabs[6]:
+        export_files = export_analysis_bundle(result, source_path, st.session_state.get("analysis_key"), team=club_team)
+        st.info(f"Resultados guardados en: {next(iter(export_files.values())).parent}")
+        downloads = st.columns(4)
+        downloads[0].download_button("Posiciones CSV", export_files["positions_csv"].read_bytes(), "posiciones.csv", "text/csv")
+        downloads[1].download_button("Mediciones CSV", export_files["measurements_csv"].read_bytes(), "mediciones.csv", "text/csv")
+        downloads[2].download_button("Resumen CSV", export_files["summary_csv"].read_bytes(), "resumen.csv", "text/csv")
+        downloads[3].download_button("Análisis JSON", export_files["analysis_json"].read_bytes(), "analisis_futbol.json", "application/json")
         render_video_export_panel(result, source_path, club_team)
-        st.download_button("Descargar resumen.csv", result.player_summary.to_csv(index=False).encode("utf-8"), file_name="resumen_jugadores.csv", mime="text/csv")
-        st.download_button("Descargar líneas.csv", result.line_metrics.to_csv(index=False).encode("utf-8"), file_name="distancia_lineas.csv", mime="text/csv")
-        st.download_button(
-            "Descargar análisis.json",
-            export_files["analysis_json"].read_bytes(),
-            file_name="analisis_futbol.json",
-            mime="application/json",
-        )
 
 
 def main() -> None:
@@ -964,16 +1163,15 @@ def main() -> None:
                 help="Solo cambia la presentación; no vuelve a detectar.",
             )
 
-            st.subheader("Táctica")
-            formation_options = [
-                "Automática",
-                "4-3-3",
-                "4-2-3-1",
-                "4-4-2",
-                "Manual (correcciones)",
-            ]
-            formation_blue = st.selectbox("Formación del equipo A", formation_options, index=1)
-            formation_red = st.selectbox("Formación del equipo B", formation_options, index=1)
+            st.subheader("Campo y orientación")
+            st.caption("Las posiciones tácticas y la línea defensiva se asignan manualmente después del análisis.")
+            dimension_columns = st.columns(2)
+            pitch_length_m = dimension_columns[0].number_input(
+                "Longitud del campo (m)", min_value=80.0, max_value=120.0, value=105.0, step=0.5,
+            )
+            pitch_width_m = dimension_columns[1].number_input(
+                "Anchura del campo (m)", min_value=45.0, max_value=90.0, value=68.0, step=0.5,
+            )
             attack_blue = st.selectbox(
                 "Equipo A ataca hacia",
                 ["+x", "-x"],
@@ -1047,9 +1245,9 @@ def main() -> None:
 
 1. Selecciona el modelo `BEST` más reciente.
 2. Indica los dos colores de camiseta del partido.
-3. Elige la formación y la dirección de ataque.
+3. Indica las dimensiones del campo y la dirección de ataque.
 4. Carga el vídeo y pulsa **Analizar vídeo**.
-5. Corrige equipos, números o roles en la pestaña **Correcciones** y reanaliza una sola vez.
+5. Asigna posiciones y la línea defensiva manualmente; se aplican sin volver a ejecutar el modelo.
 """
         )
         return
@@ -1096,7 +1294,7 @@ def main() -> None:
 
 1. Busca un segundo donde se vean al menos cuatro cruces o esquinas de líneas.
 2. Para cada referencia introduce su posición en la imagen (`x_px`, `y_px`).
-3. Indica qué punto real del campo es (`x_campo_m`, `y_campo_m`) sobre 105 × 68 m.
+3. Indica qué punto real del campo es (`x_campo_m`, `y_campo_m`) usando las dimensiones configuradas.
 4. Pulsa **Preparar esta calibración** y después **Reanalizar**.
 """
             )
@@ -1118,9 +1316,9 @@ def main() -> None:
                 )
                 default_correspondences = pd.DataFrame([
                     {"referencia": "Punto conocido 1", "x_px": None, "y_px": None, "x_campo_m": 0.0, "y_campo_m": 0.0},
-                    {"referencia": "Punto conocido 2", "x_px": None, "y_px": None, "x_campo_m": 105.0, "y_campo_m": 0.0},
-                    {"referencia": "Punto conocido 3", "x_px": None, "y_px": None, "x_campo_m": 105.0, "y_campo_m": 68.0},
-                    {"referencia": "Punto conocido 4", "x_px": None, "y_px": None, "x_campo_m": 0.0, "y_campo_m": 68.0},
+                    {"referencia": "Punto conocido 2", "x_px": None, "y_px": None, "x_campo_m": pitch_length_m, "y_campo_m": 0.0},
+                    {"referencia": "Punto conocido 3", "x_px": None, "y_px": None, "x_campo_m": pitch_length_m, "y_campo_m": pitch_width_m},
+                    {"referencia": "Punto conocido 4", "x_px": None, "y_px": None, "x_campo_m": 0.0, "y_campo_m": pitch_width_m},
                 ])
                 edited_points = st.data_editor(
                     default_correspondences,
@@ -1193,7 +1391,11 @@ def main() -> None:
     )
     if effective_calibration:
         try:
-            correspondences = parse_calibration_correspondences(effective_calibration)
+            correspondences = parse_calibration_correspondences(
+                effective_calibration,
+                pitch_length_m=pitch_length_m,
+                pitch_width_m=pitch_width_m,
+            )
             st.success(f"Calibración lista · {len(correspondences[0])} referencias.")
             if st.button(
                 "Guardar calibración para este vídeo",
@@ -1203,6 +1405,8 @@ def main() -> None:
                     video_path,
                     effective_calibration,
                     team=club_team,
+                    pitch_length_m=pitch_length_m,
+                    pitch_width_m=pitch_width_m,
                 )
                 st.success(f"Calibración guardada: {saved_path}")
         except ValueError as exc:
@@ -1214,6 +1418,13 @@ def main() -> None:
         )
 
     saved_corrections = load_corrections(correction_path(video_path, team=club_team))
+    saved_corrections.video_key = current_video_fingerprint
+    saved_corrections.attack_blue = attack_blue
+    saved_corrections.attack_red = attack_red
+    saved_corrections.halftime_s = float(halftime_s) if switch_ends_at_halftime else None
+    saved_corrections.switch_ends_at_halftime = bool(switch_ends_at_halftime)
+    saved_corrections.pitch_length_m = float(pitch_length_m)
+    saved_corrections.pitch_width_m = float(pitch_width_m)
     configuration = {
         "pipeline_version": PIPELINE_CACHE_VERSION,
         "club_team": club_team,
@@ -1226,13 +1437,12 @@ def main() -> None:
         "device": device_choice,
         "team_colour_blue": team_colour_blue if use_kit_colours else None,
         "team_colour_red": team_colour_red if use_kit_colours else None,
-        "formation_blue": formation_blue,
-        "formation_red": formation_red,
+        "pitch_length_m": float(pitch_length_m),
+        "pitch_width_m": float(pitch_width_m),
         "attack_blue": attack_blue,
         "attack_red": attack_red,
         "switch_ends_at_halftime": switch_ends_at_halftime,
         "halftime_s": halftime_s if switch_ends_at_halftime else None,
-        "corrections": [vars(item) for item in saved_corrections.players],
     }
     current_analysis_key = analysis_key(video_path, configuration)
     previous_result = st.session_state.get("analysis_result")
@@ -1264,6 +1474,7 @@ def main() -> None:
             status.caption(message)
 
         try:
+            save_corrections(correction_path(video_path, team=club_team), saved_corrections)
             result = load_analysis_cache(current_analysis_key, team=club_team)
             if result is None:
                 result = analyze_video(
@@ -1277,8 +1488,6 @@ def main() -> None:
                     progress_callback=on_progress,
                     source_name=source_name,
                     corrections=saved_corrections,
-                    formation_blue=formation_blue,
-                    formation_red=formation_red,
                     attack_blue=attack_blue,
                     attack_red=attack_red,
                     automatic_calibration=automatic_calibration,
@@ -1286,6 +1495,8 @@ def main() -> None:
                     switch_ends_at_halftime=switch_ends_at_halftime,
                     team_colour_blue=team_colour_blue if use_kit_colours else None,
                     team_colour_red=team_colour_red if use_kit_colours else None,
+                    pitch_length_m=pitch_length_m,
+                    pitch_width_m=pitch_width_m,
                 )
                 save_analysis_cache(current_analysis_key, result, team=club_team)
                 status.caption("Análisis procesado y guardado en caché.")
