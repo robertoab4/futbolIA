@@ -1,0 +1,7 @@
+[server]
+enableStaticServing = true
+# Streamlit's default is 200 MB. The local-path option in the app is still the
+# preferred way to process multi-GB match files without copying them through
+# the browser.
+maxUploadSize = 4096
+maxMessageSize = 4096

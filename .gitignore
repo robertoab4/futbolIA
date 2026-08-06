@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+venv/
+.streamlit/secrets.toml
+.analysis_cache/
+static/media/
+outputs/
+club_data/
+uploads/
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.pt
+*.onnx

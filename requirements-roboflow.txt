@@ -1,0 +1,7 @@
+# Instalar en un entorno separado de la aplicación principal.
+# Roboflow documenta actualmente soporte del SDK para Python < 3.13.
+roboflow>=1.1
+# El SDK necesita torch para empaquetar pesos YOLO personalizados.
+torch>=2.0,<3
+# Roboflow necesita Ultralytics para empaquetar pesos YOLO11.
+ultralytics>=8.3.0,<=8.3.40
