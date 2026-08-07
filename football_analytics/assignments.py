@@ -120,6 +120,9 @@ def assign_tactical_roster(
             source.loc[mask & source["role"].eq("Jugador"), "team"] = correction.team
 
     players = source[source["role"].eq("Jugador") & source["team"].isin(["Azul", "Rojo"])].copy()
+    unassigned_players = source[
+        source["role"].eq("Jugador") & ~source["team"].isin(["Azul", "Rojo"])
+    ].copy()
     if "grass_score" in players:
         players = players[players["grass_score"].ge(float(min_grass_score))].copy()
     if calibrated:
@@ -133,8 +136,10 @@ def assign_tactical_roster(
     track_slots: dict[tuple[str, int], int] = {}
     slot_positions: dict[str, dict[int, tuple[float, float]]] = defaultdict(dict)
 
-    for frame, frame_rows in players.groupby("frame", sort=True):
-        current_time = float(frame_rows["time_s"].iloc[0]) if "time_s" in frame_rows else 0.0
+    for frame in sorted(pd.to_numeric(source["frame"], errors="coerce").dropna().astype(int).unique()):
+        frame_rows = players[players["frame"].eq(frame)].copy()
+        source_frame = source[source["frame"].eq(frame)]
+        current_time = float(source_frame["time_s"].iloc[0]) if "time_s" in source_frame else 0.0
         after_halftime = bool(
             switch_ends_at_halftime and halftime_s is not None and halftime_s > 0 and current_time >= halftime_s
         )
@@ -253,6 +258,21 @@ def assign_tactical_roster(
             rows["status"] = "visible"
             rows["inferred"] = False
             output.append(rows.drop(columns=["_manual", "_persistent", "_score"], errors="ignore"))
+
+        # Ambiguous shirts remain selectable and visible. They deliberately
+        # receive no tactical number and do not count towards either roster.
+        # This is safer than silently inserting an opponent in the wrong team.
+        frame_unassigned = unassigned_players[unassigned_players["frame"].eq(frame)].copy()
+        if not frame_unassigned.empty:
+            frame_unassigned = frame_unassigned.sort_values("confidence", ascending=False).drop_duplicates("internal_id")
+            frame_unassigned["slot_number"] = pd.NA
+            frame_unassigned["display_label"] = "?"
+            frame_unassigned["tactical_role"] = "Desconocido"
+            frame_unassigned["tactical_position"] = "Sin asignar"
+            frame_unassigned["attack_direction"] = ""
+            frame_unassigned["status"] = "visible"
+            frame_unassigned["inferred"] = False
+            output.append(frame_unassigned)
 
         frame_officials = officials[officials["frame"].eq(frame)].copy()
         if not frame_officials.empty:

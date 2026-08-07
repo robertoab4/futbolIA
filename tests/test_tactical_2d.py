@@ -8,6 +8,7 @@ from football_analytics.corrections import (
     HeatmapSettings,
     IdentityCorrection,
     PlayerCorrection,
+    TeamColourCalibration,
     apply_identity_corrections,
     apply_manual_assignments,
     load_corrections,
@@ -135,6 +136,7 @@ def test_corrections_persist_all_match_settings(tmp_path):
         switch_ends_at_halftime=True,
         pitch_length_m=100.0,
         pitch_width_m=64.0,
+        team_colours=TeamColourCalibration([2], [4], 0.25),
         heatmap=HeatmapSettings(90, 58, 2.0, 0.6, 0.35, "samples", True),
     )
     save_corrections(path, original)
@@ -142,6 +144,9 @@ def test_corrections_persist_all_match_settings(tmp_path):
     assert loaded.players[0].tactical_position == "Lateral derecho"
     assert loaded.defensive_lines[0].track_ids == [2, 3, 4, 5]
     assert loaded.pitch_length_m == 100.0 and loaded.switch_ends_at_halftime
+    assert loaded.team_colours.blue_anchor_ids == [2]
+    assert loaded.team_colours.red_anchor_ids == [4]
+    assert loaded.team_colours.minimum_confidence == 0.25
     assert loaded.heatmap.normalization == "samples"
 
 

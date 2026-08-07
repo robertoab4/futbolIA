@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -18,6 +17,12 @@ from .assignments import assign_tactical_roster, validate_roster
 from .config import DEFAULT_MODEL_PATH, MIN_PLAYER_GRASS_SCORE
 from .corrections import CorrectionSet, apply_manual_assignments
 from .defensive_line import METRIC_COLUMNS, build_defensive_line_metrics
+from .team_classifier import (
+    KIT_FEATURE_COLUMNS,
+    TeamAssigner,
+    _extract_color_feature,
+    _feature_from_hex,
+)
 from .trajectory import TrajectoryConfig, foot_contact_from_box, stabilize_trajectories
 
 PLAYER_NAMES = {
@@ -31,7 +36,7 @@ OFFICIAL_NAMES = {
 }
 BALL_NAMES = {"ball", "football", "soccer ball", "sports ball"}
 TRACKABLE_NAMES = PLAYER_NAMES | OFFICIAL_NAMES | BALL_NAMES
-PIPELINE_CACHE_VERSION = 11
+PIPELINE_CACHE_VERSION = 12
 LOGGER = logging.getLogger("football_analytics.pipeline")
 
 
@@ -143,72 +148,6 @@ def device_diagnostics() -> dict[str, object]:
     return details
 
 
-def _extract_color_feature(frame: np.ndarray, box: np.ndarray) -> np.ndarray | None:
-    """Extract a robust colour feature from the torso area.
-
-    RGB brightness is retained deliberately: a white shirt has very little
-    saturation, so a hue-only feature silently discarded it in earlier
-    versions and mixed white and coloured teams.
-    """
-
-    import cv2
-
-    x1, y1, x2, y2 = [int(v) for v in box]
-    height, width = frame.shape[:2]
-    x1, x2 = max(0, x1), min(width, x2)
-    y1, y2 = max(0, y1), min(height, y2)
-    if x2 <= x1 or y2 <= y1:
-        return None
-    box_height = y2 - y1
-    box_width = x2 - x1
-    shirt = frame[
-        y1 + int(box_height * 0.18): y1 + int(box_height * 0.58),
-        x1 + int(box_width * 0.20): x1 + int(box_width * 0.80),
-    ]
-    if shirt.size == 0:
-        return None
-    pixels_bgr = shirt.reshape(-1, 3).astype(np.float32)
-    hsv = cv2.cvtColor(shirt, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(np.float32)
-    # Ignore only near-black pixels (shadows/text). Low-saturation pixels must
-    # remain because they are the evidence for white and grey kits.
-    mask = hsv[:, 2] > 28
-    if int(mask.sum()) < 8:
-        return None
-    selected_hsv = hsv[mask]
-    selected_rgb = pixels_bgr[mask][:, ::-1] / 255.0
-    rgb = np.median(selected_rgb, axis=0)
-    saturation = float(np.median(selected_hsv[:, 1]) / 255.0)
-    value = float(np.median(selected_hsv[:, 2]) / 255.0)
-    colourful = selected_hsv[:, 1] > 35
-    if int(colourful.sum()) >= 8:
-        hue = selected_hsv[colourful, 0] / 180.0 * 2 * math.pi
-        hue_cos = float(np.cos(hue).mean()) * saturation
-        hue_sin = float(np.sin(hue).mean()) * saturation
-    else:
-        hue_cos = 0.0
-        hue_sin = 0.0
-    return np.asarray(
-        [float(rgb[0]), float(rgb[1]), float(rgb[2]), hue_cos, hue_sin, saturation, value],
-        dtype=np.float32,
-    )
-
-
-def _feature_from_hex(colour: str | None) -> np.ndarray | None:
-    """Build the same feature used by detections from a UI colour value."""
-
-    if not colour:
-        return None
-    value = str(colour).strip().lstrip("#")
-    if len(value) != 6:
-        return None
-    try:
-        red, green, blue = (int(value[index:index + 2], 16) for index in (0, 2, 4))
-    except ValueError:
-        return None
-    sample = np.full((24, 24, 3), (blue, green, red), dtype=np.uint8)
-    return _extract_color_feature(sample, np.asarray([0, 0, 24, 24], dtype=float))
-
-
 def _grass_contact_score(frame: np.ndarray, x_px: float, y_px: float, box_width: float) -> float:
     """Estimate whether the player's feet touch green playing surface."""
 
@@ -224,71 +163,6 @@ def _grass_contact_score(frame: np.ndarray, x_px: float, y_px: float, box_width:
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     green = (hsv[:, :, 0] >= 25) & (hsv[:, :, 0] <= 100) & (hsv[:, :, 1] >= 25) & (hsv[:, :, 2] >= 20)
     return float(green.mean())
-
-
-class TeamAssigner:
-    """Assign two unsupervised visual clusters to blue and red display teams."""
-
-    def __init__(
-        self,
-        max_features_per_track: int = 20,
-        blue_reference: str | None = None,
-        red_reference: str | None = None,
-    ):
-        self.features: dict[int, list[np.ndarray]] = {}
-        self.max_features_per_track = max_features_per_track
-        self.centers: np.ndarray | None = None
-        blue = _feature_from_hex(blue_reference)
-        red = _feature_from_hex(red_reference)
-        self.reference_centers = (
-            np.asarray([blue, red], dtype=np.float32)
-            if blue is not None and red is not None
-            else None
-        )
-
-    def update(self, track_id: int, frame: np.ndarray, box: np.ndarray) -> None:
-        feature = _extract_color_feature(frame, box)
-        if feature is not None:
-            values = self.features.setdefault(int(track_id), [])
-            if len(values) < self.max_features_per_track:
-                values.append(feature)
-
-    def finalize(self) -> None:
-        if self.reference_centers is not None:
-            self.centers = self.reference_centers.copy()
-            return
-        vectors = []
-        for track_id in sorted(self.features):
-            values = self.features[track_id]
-            if values:
-                vectors.append(np.median(np.asarray(values), axis=0))
-        if len(vectors) < 2:
-            self.centers = np.asarray(vectors, dtype=np.float32) if vectors else None
-            return
-        data = np.asarray(vectors, dtype=np.float32)
-        # Farthest-point initialization is more stable than choosing the first
-        # two detections when the opening frames contain only one team.
-        first = 0
-        second = int(np.argmax(np.linalg.norm(data - data[first], axis=1)))
-        centers = np.asarray([data[first], data[second]], dtype=np.float32)
-        for _ in range(15):
-            labels = np.argmin(((data[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2), axis=1)
-            updated = np.asarray(
-                [data[labels == index].mean(axis=0) if np.any(labels == index) else centers[index] for index in range(2)],
-                dtype=np.float32,
-            )
-            if np.allclose(updated, centers):
-                break
-            centers = updated
-        self.centers = centers
-
-    def label(self, track_id: int) -> str:
-        values = self.features.get(int(track_id), [])
-        if self.centers is None or not values:
-            return "Sin asignar"
-        feature = np.median(np.asarray(values), axis=0)
-        index = int(np.argmin(((self.centers - feature[None, :]) ** 2).sum(axis=1)))
-        return "Azul" if index == 0 else "Rojo"
 
 
 def _assign_detected_goalkeepers(
@@ -326,10 +200,14 @@ def _assign_detected_goalkeepers(
             continue
         blue_distance = abs(x_m - blue_goal)
         red_distance = abs(x_m - red_goal)
+        nearest_distance = min(blue_distance, red_distance)
         output.at[index, "team"] = "Azul" if blue_distance <= red_distance else "Rojo"
+        output.at[index, "team_confidence"] = float(np.clip(1.0 - (nearest_distance / 35.0), 0.35, 1.0))
+        output.at[index, "team_samples"] = 1
+        output.at[index, "team_source"] = "portería defendida + clase portero"
         # The class alone is insufficient: a field player can be confused with
         # a goalkeeper. Reserve tactical number 1 only near an end of the pitch.
-        output.at[index, "goalkeeper_candidate"] = min(blue_distance, red_distance) <= 25.0
+        output.at[index, "goalkeeper_candidate"] = nearest_distance <= 25.0
     return output
 
 
@@ -406,6 +284,7 @@ def analyze_video(
     min_grass_score: float = MIN_PLAYER_GRASS_SCORE,
     team_colour_blue: str | None = None,
     team_colour_red: str | None = None,
+    minimum_team_confidence: float = 0.18,
     pitch_length_m: float = 105.0,
     pitch_width_m: float = 68.0,
 ) -> AnalysisResult:
@@ -460,6 +339,7 @@ def analyze_video(
     assigner = TeamAssigner(
         blue_reference=team_colour_blue,
         red_reference=team_colour_red,
+        minimum_confidence=minimum_team_confidence,
     )
     records: list[dict[str, object]] = []
     max_frame = total_frames
@@ -510,8 +390,19 @@ def analyze_video(
                     class_name = _model_class_name(names, class_id)
                     role = _role_from_class_name(class_name)
                     detected_goalkeeper = _is_goalkeeper_class(class_name)
+                    detection_confidence = float(tracked.confidence[index]) if tracked.confidence is not None else 0.0
+                    kit_observation = None
                     if role == "Jugador" and not detected_goalkeeper:
-                        assigner.update(int(track_id), frame, box)
+                        kit_observation = assigner.update(
+                            int(track_id),
+                            frame,
+                            box,
+                            detection_confidence=detection_confidence,
+                        )
+                    kit_values = {
+                        column: round(float(kit_observation.feature[position]), 5) if kit_observation is not None else None
+                        for position, column in enumerate(KIT_FEATURE_COLUMNS)
+                    }
                     records.append(
                         {
                             "frame": int(frame_index),
@@ -530,8 +421,10 @@ def analyze_video(
                             "y_m": round(y_m, 4),
                             "coordinate_valid": bool(coordinate_valid),
                             "coordinate_confidence": round(float(coordinate_confidence), 4),
-                            "confidence": round(float(tracked.confidence[index]) if tracked.confidence is not None else 0.0, 4),
+                            "confidence": round(detection_confidence, 4),
                             "grass_score": round(_grass_contact_score(frame, x_px, y_px, x2 - x1), 4),
+                            "kit_quality": round(float(kit_observation.quality), 4) if kit_observation is not None else None,
+                            **kit_values,
                         }
                     )
             frame_index += 1
@@ -546,10 +439,17 @@ def analyze_video(
     if tracks.empty:
         warnings.append("No se detectaron jugadores. Prueba con un modelo específico de fútbol o baja el umbral.")
     else:
-        tracks["team"] = tracks["track_id"].map(assigner.label)
-        tracks.loc[tracks["role"] == "Arbitro", "team"] = "Arbitro"
-        tracks.loc[tracks["role"] == "Linier", "team"] = "Linier"
-        tracks.loc[tracks["role"] == "Balón", "team"] = "Balón"
+        team_assignments = tracks["track_id"].map(assigner.assignment)
+        tracks["team"] = team_assignments.map(lambda value: value.team)
+        tracks["team_confidence"] = team_assignments.map(lambda value: round(float(value.confidence), 4))
+        tracks["team_samples"] = team_assignments.map(lambda value: int(value.samples))
+        tracks["team_source"] = team_assignments.map(lambda value: value.source)
+        for role_name in ("Arbitro", "Linier", "Balón"):
+            role_mask = tracks["role"] == role_name
+            tracks.loc[role_mask, "team"] = role_name
+            tracks.loc[role_mask, "team_confidence"] = tracks.loc[role_mask, "confidence"]
+            tracks.loc[role_mask, "team_samples"] = 1
+            tracks.loc[role_mask, "team_source"] = "clase del detector"
         tracks = _assign_detected_goalkeepers(
             tracks,
             attack_blue=attack_blue,
@@ -558,6 +458,9 @@ def analyze_video(
             switch_ends_at_halftime=switch_ends_at_halftime,
             pitch_length_m=pitch_length_m,
         )
+        # Manual corrections restore from this field, so preserve the improved
+        # colour assignment (including the explicit ambiguous state).
+        tracks["detected_team"] = tracks["team"]
         tracks["zone"] = [
             zone_name(x, y, pitch_length_m, pitch_width_m)
             if bool(valid) and np.isfinite([x, y]).all()
@@ -574,8 +477,14 @@ def analyze_video(
             warnings.append(
                 "La homografía tiene confianza baja; el mapa es orientativo y las distancias en metros están desactivadas."
             )
-        if tracks.loc[tracks["role"] == "Jugador", "team"].eq("Sin asignar").any():
-            warnings.append("Algunos tracks no tienen suficiente color visible para asignarlos automáticamente a un equipo.")
+        player_rows = tracks.loc[tracks["role"] == "Jugador"]
+        ambiguous_rows = int(player_rows["team"].eq("Sin asignar").sum())
+        if ambiguous_rows:
+            ambiguous_percentage = 100.0 * ambiguous_rows / max(len(player_rows), 1)
+            warnings.append(
+                f"El {ambiguous_percentage:.1f}% de las observaciones de jugadores no tiene color suficiente "
+                "para asignar un equipo con seguridad; se mantiene como 'Sin asignar' en vez de mezclar equipos."
+            )
 
     tracks = assign_tactical_roster(
         tracks,

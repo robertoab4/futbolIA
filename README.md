@@ -12,6 +12,7 @@ El detector responde a «dónde hay un jugador». El entrenador decide «quién 
 - Homografía manual o automática, dimensiones de campo configurables y estado visible de confianza.
 - Filtrado de coordenadas imposibles, outliers, saltos bruscos y trayectorias inestables.
 - Selección de jugadores desde el vídeo o el mapa 2D.
+- Separación temporal de equipaciones con confianza, estado `Sin asignar` y calibración manual por partido.
 - Nombre, dorsal, equipo, número y posición táctica asignados manualmente.
 - Corrección y fusión de identidades de tracking por intervalo de frames.
 - Línea defensiva manual de tres, cuatro o cinco jugadores, con orden definido por el entrenador.
@@ -56,7 +57,7 @@ Abre [http://localhost:8501](http://localhost:8501) si el navegador no se abre a
 1. Selecciona la categoría del club.
 2. Elige el modelo `DATASET_vN_yolo11n_best.pt` más reciente en el desplegable.
 3. Configura confianza, muestreo y dispositivo.
-4. Indica un color representativo de la camiseta de cada equipo.
+4. Indica un color aproximado de la camiseta de cada equipo. El sistema aprende después los píxeles reales del vídeo; no compara cada caja únicamente con el color ideal.
 5. Introduce las dimensiones del terreno; el valor inicial es `105 × 68 m`.
 6. Indica hacia qué portería ataca cada equipo y si cambia de lado tras el descanso.
 7. Carga el vídeo o pega una ruta local. La ruta local es recomendable para partidos de varios GB.
@@ -70,8 +71,10 @@ Cambiar controles dentro del formulario no ejecuta el modelo. Puedes preparar va
 - **Confianza mínima**: una cifra baja encuentra más jugadores lejanos, pero también acepta más falsos positivos. `0,25–0,35` suele ser un punto de partida útil.
 - **Procesar 1 de cada N frames**: `1` procesa todos los frames; `2` procesa uno de cada dos. Un valor mayor es más rápido, pero reduce continuidad y precisión temporal.
 - **Dispositivo**: `auto` usa CUDA si PyTorch la detecta; `cuda` la solicita expresamente; `cpu` fuerza el procesador.
+- **Confianza mínima de equipación**: un valor mayor evita mezclas, pero deja más jugadores en gris como `Sin asignar`. Es preferible una duda visible a introducir un rival en el equipo equivocado.
 
 El detector no utiliza clases `Defensa`, `Mediocentro` o `Delantero`. Las clases de Roboflow siguen siendo objetos como `player`, `goalkeeper`, `referee`, `assistant_referee` y `ball`.
+Tampoco debes crear clases permanentes `equipo_1`, `equipo_2`, `verde` o `azul`: las equipaciones cambian en cada partido y esa separación se realiza después de detectar al jugador.
 
 ## Calibración y homografía
 
@@ -113,6 +116,21 @@ La pestaña **Vídeo + mapa 2D** contiene:
 - medición congelable mientras el vídeo continúa.
 
 Las posiciones inválidas no se dibujan. Durante una oclusión corta puede mostrarse una estimación discontinua y de menor opacidad; al superar el límite configurado desaparece.
+
+## Separar y corregir equipos
+
+La pestaña **Equipos** es el paso recomendado inmediatamente después de analizar el vídeo:
+
+1. Mueve **Instante para elegir muestras de camiseta** hasta un frame donde se vean bien ambos equipos.
+2. Pulsa una caja para identificar al jugador o selecciónalo por su ID.
+3. En **Muestras del equipo A** elige uno o varios jugadores de una equipación.
+4. En **Muestras del equipo B** elige uno o varios de la otra equipación.
+5. Pulsa **Recalibrar equipos sin ejecutar YOLO**.
+6. Revisa el vídeo y el mapa. Si una identidad concreta sigue mal, selecciónala y pulsa **Asignar al equipo A/B**.
+
+La recalibración utiliza las muestras de color ya guardadas durante el primer procesamiento: no vuelve a ejecutar el modelo y queda persistida para ese partido. Conviene elegir jugadores grandes, bien iluminados y sin oclusiones. Si es posible, usa dos o tres ejemplos por equipo tomados de zonas distintas del campo.
+
+La clasificación combina el torso de la caja, varias observaciones temporales y la consistencia del tracking. Si un ID contiene colores de ambos equipos —por ejemplo, tras un cruce— se marca como `Sin asignar` en gris en vez de elegir un equipo sin seguridad. Los porteros se tratan aparte porque su equipación suele ser distinta.
 
 ## Editar posiciones tácticas
 
@@ -192,6 +210,7 @@ Para cada partido se guardan:
 - asignaciones de jugadores;
 - nombres, dorsales y posiciones;
 - correcciones de identidad;
+- muestras de equipación y confianza mínima de equipos;
 - integrantes y orden de la defensa;
 - dimensiones del campo;
 - orientación y descanso;
@@ -222,7 +241,7 @@ El MP4 se genera en segundo plano, incluye cajas, etiquetas, el mini mapa opcion
 vídeo
   → pipeline.py: detección YOLO
   → Supervision ByteTrack
-  → separación de equipaciones
+  → team_classifier.py: equipaciones, confianza y muestras del entrenador
   → geometry.py: calibración y homografía
   → assignments.py: IDs visuales y máximo 11 por equipo
   → trajectory.py: validación, outliers y suavizado
@@ -237,6 +256,7 @@ Responsabilidades principales:
 ```text
 app.py                                  Interfaz Streamlit
 football_analytics/pipeline.py          Detección, tracking y preprocesado
+football_analytics/team_classifier.py   Clasificación temporal de equipaciones
 football_analytics/geometry.py          Calibración, homografía y confianza
 football_analytics/trajectory.py        Validación y estabilización temporal
 football_analytics/assignments.py       Límite de plantilla y números únicos
@@ -260,10 +280,10 @@ Los cálculos tácticos no están mezclados con el dibujo. Los antiguos componen
 Resultado actual:
 
 ```text
-40 passed
+45 passed
 ```
 
-Las pruebas cubren homografía, límites del campo, contacto de los pies, filtrado de outliers, suavizado, distancias, números únicos, prioridad manual, portero con número 1, defensas de tres/cuatro/cinco, oclusión temporal, correcciones de identidad, persistencia, orientación entre partes, mapas de calor y hashes de los pesos locales.
+Las pruebas cubren homografía, límites del campo, contacto de los pies, filtrado de outliers, suavizado, distancias, números únicos, clasificación temporal de equipaciones, ambigüedad tras cambios de identidad, muestras manuales de equipo, prioridad manual, portero con número 1, defensas de tres/cuatro/cinco, oclusión temporal, correcciones de identidad, persistencia, orientación entre partes, mapas de calor y hashes de los pesos locales.
 
 ## Pesos y entrenamiento
 
@@ -280,7 +300,7 @@ Esta tarea no entrena modelos. Para el flujo de datasets y Roboflow consulta [GU
 - Hasta disponer de partidos reales del club no puede validarse la robustez con esas cámaras, alturas, campos y equipaciones concretas.
 - Una sola cámara no puede recuperar metros fiables si no se ven suficientes referencias del terreno.
 - ByteTrack puede cambiar IDs tras una oclusión larga o un corte; por eso existe la corrección manual por intervalo.
-- La separación de equipos por color necesita colores representativos y puede fallar con sombras, petos parecidos o porteros vestidos como árbitros.
+- La separación automática puede quedar ambigua con petos casi idénticos, cajas muy pequeñas, contraluces u oclusiones. En esos casos la pestaña **Equipos** permite calibrar y bloquear la decisión sin reanalizar el vídeo.
 - Los jugadores fuera de plano no tienen posición: no se inventan para completar once.
 - El balón solo se representa cuando existe una detección válida.
 - Velocidades, recorridos y distancias siguen siendo estimaciones condicionadas por calibración, tracking y frecuencia de muestreo.

@@ -126,6 +126,33 @@ class IdentityCorrection:
 
 
 @dataclass
+class TeamColourCalibration:
+    """Coach-selected examples used to learn both real kits in one match."""
+
+    blue_anchor_ids: list[int] = field(default_factory=list)
+    red_anchor_ids: list[int] = field(default_factory=list)
+    minimum_confidence: float = 0.18
+
+    @property
+    def active(self) -> bool:
+        return bool(self.blue_anchor_ids and self.red_anchor_ids)
+
+    def validate(self) -> None:
+        blue = [int(value) for value in self.blue_anchor_ids]
+        red = [int(value) for value in self.red_anchor_ids]
+        if any(value < 0 for value in (*blue, *red)):
+            raise ValueError("Los identificadores de muestra de equipación no pueden ser negativos.")
+        if len(set(blue)) != len(blue) or len(set(red)) != len(red):
+            raise ValueError("Una misma muestra de equipación no debe repetirse dentro de un equipo.")
+        if set(blue) & set(red):
+            raise ValueError("Un jugador no puede ser muestra de los dos equipos.")
+        if bool(blue) != bool(red):
+            raise ValueError("Selecciona al menos una muestra de cada equipo.")
+        if not 0.0 <= float(self.minimum_confidence) <= 1.0:
+            raise ValueError("La confianza mínima de equipos debe estar entre 0 y 1.")
+
+
+@dataclass
 class DefensiveLineSelection:
     """Ordered, manual selection of three to five defenders for one team."""
 
@@ -189,6 +216,7 @@ class CorrectionSet:
     switch_ends_at_halftime: bool = False
     pitch_length_m: float = 105.0
     pitch_width_m: float = 68.0
+    team_colours: TeamColourCalibration = field(default_factory=TeamColourCalibration)
     heatmap: HeatmapSettings = field(default_factory=HeatmapSettings)
 
     def validate(self) -> None:
@@ -212,6 +240,7 @@ class CorrectionSet:
             raise ValueError("La dirección de ataque debe ser +x o -x.")
         if float(self.pitch_length_m) <= 0 or float(self.pitch_width_m) <= 0:
             raise ValueError("Las dimensiones del terreno deben ser positivas.")
+        self.team_colours.validate()
         self.heatmap.validate()
 
     def by_track(self) -> dict[int, PlayerCorrection]:
@@ -368,6 +397,7 @@ def load_corrections(path: str | Path) -> CorrectionSet:
         switch_ends_at_halftime=bool(payload.get("switch_ends_at_halftime", False)),
         pitch_length_m=float(payload.get("pitch_length_m", 105.0)),
         pitch_width_m=float(payload.get("pitch_width_m", 68.0)),
+        team_colours=TeamColourCalibration(**payload.get("team_colours", {})),
         heatmap=HeatmapSettings(**payload.get("heatmap", {})),
     )
     result.validate()
