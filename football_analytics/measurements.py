@@ -9,7 +9,6 @@ import numpy as np
 import pandas as pd
 
 from .geometry import PITCH_LENGTH_M, PITCH_WIDTH_M
-from .tactics import build_tactical_lines, line_separations
 
 
 @dataclass(frozen=True)
@@ -34,15 +33,21 @@ def player_to_player(row_a: pd.Series, row_b: pd.Series, calibrated: bool) -> Me
     return Measurement("player-player", "Distancia estimada entre jugadores", euclidean_distance(a, b), a, b)
 
 
-def player_to_boundary(row: pd.Series, boundary: str, calibrated: bool) -> Measurement:
+def player_to_boundary(
+    row: pd.Series,
+    boundary: str,
+    calibrated: bool,
+    pitch_length_m: float = PITCH_LENGTH_M,
+    pitch_width_m: float = PITCH_WIDTH_M,
+) -> Measurement:
     if not calibrated:
         raise ValueError("La distancia solo está disponible con una calibración válida.")
     a = (float(row["x_m"]), float(row["y_m"]))
     targets = {
-        "goal_left": (0.0, float(np.clip(a[1], 0.0, PITCH_WIDTH_M))),
-        "goal_right": (PITCH_LENGTH_M, float(np.clip(a[1], 0.0, PITCH_WIDTH_M))),
-        "touchline_top": (float(np.clip(a[0], 0.0, PITCH_LENGTH_M)), 0.0),
-        "touchline_bottom": (float(np.clip(a[0], 0.0, PITCH_LENGTH_M)), PITCH_WIDTH_M),
+        "goal_left": (0.0, float(np.clip(a[1], 0.0, pitch_width_m))),
+        "goal_right": (float(pitch_length_m), float(np.clip(a[1], 0.0, pitch_width_m))),
+        "touchline_top": (float(np.clip(a[0], 0.0, pitch_length_m)), 0.0),
+        "touchline_bottom": (float(np.clip(a[0], 0.0, pitch_length_m)), float(pitch_width_m)),
     }
     if boundary not in targets:
         raise ValueError(f"Línea de campo desconocida: {boundary}")
@@ -73,8 +78,14 @@ def build_quick_measurements(
     tracks: pd.DataFrame,
     calibrated: bool,
     interval_frames: int = 1,
+    pitch_length_m: float = PITCH_LENGTH_M,
+    pitch_width_m: float = PITCH_WIDTH_M,
 ) -> pd.DataFrame:
-    """Export repeatable coach metrics for every sampled visible frame."""
+    """Export geometry-only team dimensions for every sampled frame.
+
+    Tactical lines are intentionally absent: defensive-line metrics are built
+    exclusively from the coach's saved manual selection.
+    """
 
     columns = ["frame", "time_s", "team", "metric", "distance_estimated_m", "method"]
     if not calibrated or tracks.empty:
@@ -86,35 +97,21 @@ def build_quick_measurements(
         if frame_rows.empty:
             continue
         time_s = float(frame_rows["time_s"].iloc[0])
-        lines = build_tactical_lines(tracks, time_s)
-        separations = line_separations(lines)
         for team in ("Azul", "Rojo"):
             players = frame_rows[
                 frame_rows["role"].eq("Jugador")
                 & frame_rows["team"].eq(team)
                 & frame_rows.get("status", "visible").eq("visible")
+                & frame_rows["x_m"].between(0.0, float(pitch_length_m))
+                & frame_rows["y_m"].between(0.0, float(pitch_width_m))
             ]
+            if "coordinate_valid" in players:
+                players = players[players["coordinate_valid"].fillna(False)]
             if len(players) >= 2:
                 values = {
                     "anchura_equipo": float(players["y_m"].max() - players["y_m"].min()),
                     "longitud_equipo": float(players["x_m"].max() - players["x_m"].min()),
                 }
-                defenders = players[players.get("tactical_role", "").eq("Defensa")]
-                if len(defenders) >= 2:
-                    values["anchura_defensiva"] = float(defenders["y_m"].max() - defenders["y_m"].min())
-                    own_goal_x = 0.0 if str(players["attack_direction"].iloc[0]) == "+x" else PITCH_LENGTH_M
-                    left_back = defenders.loc[defenders["y_m"].idxmin()]
-                    right_back = defenders.loc[defenders["y_m"].idxmax()]
-                    values["lateral_izquierdo_a_fondo"] = abs(float(left_back["x_m"]) - own_goal_x)
-                    values["lateral_derecho_a_fondo"] = abs(float(right_back["x_m"]) - own_goal_x)
-                separation = separations[separations["team"].eq(team)]
-                if not separation.empty:
-                    source = separation.iloc[0]
-                    values.update({
-                        "defensa_centro": source["defence_midfield_m"],
-                        "centro_delantera": source["midfield_attack_m"],
-                        "defensa_delantera": source["defence_attack_m"],
-                    })
                 for metric, value in values.items():
                     if pd.notna(value):
                         rows.append({
@@ -123,6 +120,6 @@ def build_quick_measurements(
                             "team": team,
                             "metric": metric,
                             "distance_estimated_m": round(float(value), 3),
-                            "method": "coordenadas de campo; líneas por mediana",
+                            "method": "coordenadas válidas del campo; sin inferencia táctica",
                         })
     return pd.DataFrame(rows, columns=columns)

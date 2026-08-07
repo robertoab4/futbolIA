@@ -7,62 +7,8 @@ from collections import defaultdict
 import numpy as np
 import pandas as pd
 
-from .corrections import CorrectionSet
+from .corrections import CorrectionSet, apply_identity_corrections, position_group
 from .config import MIN_PLAYER_GRASS_SCORE
-
-
-FORMATION_ROLES: dict[str, list[str]] = {
-    "4-3-3": ["Portero"] + ["Defensa"] * 4 + ["Centrocampista"] * 3 + ["Delantero"] * 3,
-    "4-4-2": ["Portero"] + ["Defensa"] * 4 + ["Centrocampista"] * 4 + ["Delantero"] * 2,
-    "4-2-3-1": ["Portero"] + ["Defensa"] * 4 + ["Centrocampista"] * 5 + ["Delantero"],
-    "Manual (correcciones)": ["Portero"] + ["Desconocido"] * 10,
-}
-
-
-def formation_roles(formation: str) -> list[str]:
-    return FORMATION_ROLES.get(formation, FORMATION_ROLES["4-3-3"]).copy()
-
-
-def _automatic_role_map(rows: pd.DataFrame) -> dict[int, str]:
-    """Infer three stable depth bands from each tactical slot's median position."""
-
-    field_players = rows[rows["slot_number"].notna() & rows["slot_number"].ne(1)].copy()
-    if field_players.empty:
-        return {}
-    directions = field_players.get(
-        "attack_direction",
-        pd.Series("+x", index=field_players.index, dtype=object),
-    )
-    field_players["_oriented_depth"] = np.where(
-        directions.eq("+x"),
-        field_players["x_m"].astype(float),
-        105.0 - field_players["x_m"].astype(float),
-    )
-    medians = (
-        field_players.groupby("slot_number")["_oriented_depth"]
-        .median()
-        .sort_values()
-    )
-    role_map: dict[int, str] = {1: "Portero"}
-    for role, slots in zip(
-        ("Defensa", "Centrocampista", "Delantero"),
-        np.array_split(medians.index.astype(int).to_numpy(), 3),
-    ):
-        role_map.update({int(slot): role for slot in slots})
-    return role_map
-
-
-def formation_slot_positions(formation: str, attack_direction: str) -> dict[int, tuple[float, float]]:
-    roles = formation_roles(formation)
-    positions: dict[int, tuple[float, float]] = {1: (3.0 if attack_direction == "+x" else 102.0, 34.0)}
-    depths = {"Defensa": 22.0, "Centrocampista": 52.0, "Delantero": 82.0}
-    for role in ("Defensa", "Centrocampista", "Delantero"):
-        slots = [index + 1 for index, value in enumerate(roles) if value == role]
-        for lateral_index, slot in enumerate(slots, start=1):
-            x = depths[role] if attack_direction == "+x" else 105.0 - depths[role]
-            y = 68.0 * lateral_index / (len(slots) + 1)
-            positions[slot] = (x, y)
-    return positions
 
 
 def _track_scores(players: pd.DataFrame) -> dict[int, float]:
@@ -135,8 +81,6 @@ def _greedy_match(
 def assign_tactical_roster(
     tracks: pd.DataFrame,
     corrections: CorrectionSet | None = None,
-    formation_blue: str = "4-3-3",
-    formation_red: str = "4-3-3",
     attack_blue: str = "+x",
     attack_red: str = "-x",
     max_players_per_team: int = 11,
@@ -146,6 +90,8 @@ def assign_tactical_roster(
     calibrated: bool = True,
     halftime_s: float | None = None,
     switch_ends_at_halftime: bool = False,
+    pitch_length_m: float = 105.0,
+    pitch_width_m: float = 68.0,
 ) -> pd.DataFrame:
     """Assign visible detections to unique tactical slots without inventing rows.
 
@@ -162,36 +108,38 @@ def assign_tactical_roster(
         source["role"] = "Jugador"
     if "confidence" not in source:
         source["confidence"] = 0.0
-    source["internal_id"] = source["track_id"].astype(int)
     correction_set = corrections or CorrectionSet()
     correction_set.validate()
+    source = apply_identity_corrections(source, correction_set)
     manual = correction_set.by_track()
 
     for track_id, correction in manual.items():
-        mask = source["track_id"].astype(int).eq(track_id)
-        if correction.merge_into is not None:
-            source.loc[mask, "internal_id"] = int(correction.merge_into)
+        canonical_id = int(correction.merge_into if correction.merge_into is not None else track_id)
+        mask = source["track_id"].astype(int).eq(track_id) | source["internal_id"].astype(int).eq(canonical_id)
         if correction.team:
             source.loc[mask & source["role"].eq("Jugador"), "team"] = correction.team
 
     players = source[source["role"].eq("Jugador") & source["team"].isin(["Azul", "Rojo"])].copy()
+    unassigned_players = source[
+        source["role"].eq("Jugador") & ~source["team"].isin(["Azul", "Rojo"])
+    ].copy()
     if "grass_score" in players:
         players = players[players["grass_score"].ge(float(min_grass_score))].copy()
     if calibrated:
         players = players[
-            players["x_m"].between(-1.5, 106.5)
-            & players["y_m"].between(-1.5, 69.5)
+            players["x_m"].between(-1.5, float(pitch_length_m) + 1.5)
+            & players["y_m"].between(-1.5, float(pitch_width_m) + 1.5)
         ].copy()
     officials = source[~source["role"].eq("Jugador")].copy()
     scores = _track_scores(players)
     output: list[pd.DataFrame] = []
     track_slots: dict[tuple[str, int], int] = {}
     slot_positions: dict[str, dict[int, tuple[float, float]]] = defaultdict(dict)
-    slot_positions["Azul"].update(formation_slot_positions(formation_blue, attack_blue))
-    slot_positions["Rojo"].update(formation_slot_positions(formation_red, attack_red))
 
-    for frame, frame_rows in players.groupby("frame", sort=True):
-        current_time = float(frame_rows["time_s"].iloc[0]) if "time_s" in frame_rows else 0.0
+    for frame in sorted(pd.to_numeric(source["frame"], errors="coerce").dropna().astype(int).unique()):
+        frame_rows = players[players["frame"].eq(frame)].copy()
+        source_frame = source[source["frame"].eq(frame)]
+        current_time = float(source_frame["time_s"].iloc[0]) if "time_s" in source_frame else 0.0
         after_halftime = bool(
             switch_ends_at_halftime and halftime_s is not None and halftime_s > 0 and current_time >= halftime_s
         )
@@ -281,18 +229,26 @@ def assign_tactical_roster(
             rows["slot_number"] = rows["internal_id"].astype(int).map(assigned)
             rows = rows.dropna(subset=["slot_number"]).copy()
             rows["slot_number"] = rows["slot_number"].astype(int)
-            role_map = formation_roles(formation_blue if team == "Azul" else formation_red)
-            # The homography is required for metric distances, not for the
-            # relative tactical bands.  When calibration is absent, x_m/y_m
-            # are still normalized field coordinates and can classify roles
-            # and connect lines without presenting distances as metres.
-            rows["tactical_role"] = rows["slot_number"].map(
-                lambda slot: role_map[int(slot) - 1]
-            )
+            # Tactical positions are coach decisions. A detected goalkeeper
+            # may be labelled as such; number 1 alone is not evidence that a
+            # person is the goalkeeper.
+            detected_keeper = rows.get(
+                "goalkeeper_candidate",
+                pd.Series(False, index=rows.index, dtype=bool),
+            ).fillna(False).astype(bool)
+            rows["tactical_role"] = np.where(detected_keeper, "Portero", "Desconocido")
+            rows["tactical_position"] = np.where(detected_keeper, "Portero", "Sin asignar")
             for index, row in rows.iterrows():
                 correction = manual.get(int(row["track_id"]))
-                if correction and correction.tactical_role:
-                    rows.loc[index, "tactical_role"] = correction.tactical_role
+                if correction and (correction.tactical_position or correction.tactical_role):
+                    rows.loc[index, "tactical_position"] = correction.display_position
+                    rows.loc[index, "tactical_role"] = position_group(
+                        correction.tactical_position,
+                        correction.tactical_role or "Desconocido",
+                    )
+                if correction and correction.goalkeeper:
+                    rows.loc[index, "tactical_position"] = "Portero"
+                    rows.loc[index, "tactical_role"] = "Portero"
                 slot = int(row["slot_number"])
                 internal_id = int(row["internal_id"])
                 track_slots[(team, internal_id)] = slot
@@ -302,6 +258,21 @@ def assign_tactical_roster(
             rows["status"] = "visible"
             rows["inferred"] = False
             output.append(rows.drop(columns=["_manual", "_persistent", "_score"], errors="ignore"))
+
+        # Ambiguous shirts remain selectable and visible. They deliberately
+        # receive no tactical number and do not count towards either roster.
+        # This is safer than silently inserting an opponent in the wrong team.
+        frame_unassigned = unassigned_players[unassigned_players["frame"].eq(frame)].copy()
+        if not frame_unassigned.empty:
+            frame_unassigned = frame_unassigned.sort_values("confidence", ascending=False).drop_duplicates("internal_id")
+            frame_unassigned["slot_number"] = pd.NA
+            frame_unassigned["display_label"] = "?"
+            frame_unassigned["tactical_role"] = "Desconocido"
+            frame_unassigned["tactical_position"] = "Sin asignar"
+            frame_unassigned["attack_direction"] = ""
+            frame_unassigned["status"] = "visible"
+            frame_unassigned["inferred"] = False
+            output.append(frame_unassigned)
 
         frame_officials = officials[officials["frame"].eq(frame)].copy()
         if not frame_officials.empty:
@@ -321,32 +292,23 @@ def assign_tactical_roster(
     result = result.sort_values(["team", "slot_number", "frame", "track_id"], na_position="last").reset_index(drop=True)
     result["x_m_raw"] = result["x_m"]
     result["y_m_raw"] = result["y_m"]
-    player_mask = result["role"].eq("Jugador")
-    for (_, _), indexes in result[player_mask].groupby(["team", "slot_number"]).groups.items():
-        ordered = result.loc[list(indexes)].sort_values("frame")
-        result.loc[ordered.index, "x_m"] = ordered["x_m"].rolling(3, min_periods=1).median().to_numpy()
-        result.loc[ordered.index, "y_m"] = ordered["y_m"].rolling(3, min_periods=1).median().to_numpy()
     result = result.sort_values(["frame", "team", "slot_number", "track_id"], na_position="last").reset_index(drop=True)
     result = interpolate_short_gaps(
         result,
         sample_stride=max(1, int(sample_stride)),
         max_missing_samples=max(0, int(max_interpolation_samples)),
     )
-    for team, formation in (("Azul", formation_blue), ("Rojo", formation_red)):
-        if formation != "Automática":
-            continue
-        team_mask = result["role"].eq("Jugador") & result["team"].eq(team)
-        inferred_roles = _automatic_role_map(result[team_mask])
-        result.loc[team_mask, "tactical_role"] = result.loc[team_mask, "slot_number"].map(
-            lambda slot: inferred_roles.get(int(slot), "Desconocido") if pd.notna(slot) else "Desconocido"
-        )
     for track_id, correction in manual.items():
-        if not correction.tactical_role:
+        if not (correction.tactical_position or correction.tactical_role or correction.goalkeeper):
             continue
-        result.loc[
-            result["track_id"].astype(int).eq(track_id),
-            "tactical_role",
-        ] = correction.tactical_role
+        canonical_id = int(correction.merge_into if correction.merge_into is not None else track_id)
+        mask = result["track_id"].astype(int).eq(track_id) | result["internal_id"].astype(int).eq(canonical_id)
+        result.loc[mask, "tactical_position"] = correction.display_position
+        result.loc[mask, "tactical_role"] = (
+            "Portero"
+            if correction.goalkeeper
+            else position_group(correction.tactical_position, correction.tactical_role or "Desconocido")
+        )
     return result
 
 
@@ -365,7 +327,8 @@ def interpolate_short_gaps(
         "time_s", "x1_px", "y1_px", "x2_px", "y2_px", "x_px", "y_px",
         "x_m", "y_m", "x_m_raw", "y_m_raw",
     ]
-    for (_, _), group in players.groupby(["team", "slot_number"], sort=False):
+    identity_column = "internal_id" if "internal_id" in players else "track_id"
+    for (_, _), group in players.groupby(["team", identity_column], sort=False):
         ordered = group.sort_values("frame")
         for (_, previous), (_, following) in zip(ordered.iloc[:-1].iterrows(), ordered.iloc[1:].iterrows()):
             frame_gap = int(following["frame"]) - int(previous["frame"])

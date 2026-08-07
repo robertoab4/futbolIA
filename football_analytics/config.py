@@ -45,8 +45,6 @@ class TrackingConfig:
 
 @dataclass(frozen=True)
 class TacticalConfig:
-    formation_blue: str = "4-3-3"
-    formation_red: str = "4-3-3"
     attack_blue: str = "+x"
     attack_red: str = "-x"
 
